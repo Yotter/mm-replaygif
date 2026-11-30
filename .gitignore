@@ -1,0 +1,14 @@
+# Build outputs
+bin/
+obj/
+
+# IDE / editor files
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln.docstates
+*.DotSettings.user
+
+# Local game decompilation reference
+decomp/
