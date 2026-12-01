@@ -33,6 +33,7 @@ namespace ReplayGif
         private RunRecording _recording;
         private ReplayThemeController _themeController;
         private ReplayRenderOptions _options;
+        private GameObject _cachedCityPrefab;
 
         private Coroutine _renderCoroutine;
         private bool _cancelRequested;
@@ -344,6 +345,9 @@ namespace ReplayGif
                 _currentResult = null;
             }
 
+            // Release reference to the loaded city prefab asset without destroying the asset itself.
+            _cachedCityPrefab = null;
+
             if (_themeController != null)
             {
                 _themeController.Dispose();
@@ -453,11 +457,14 @@ namespace ReplayGif
             ReplayRenderOptions snapshotOptions = _options.Clone();
 
             _renderCoroutine = StartCoroutine(ReplayEngine.RenderReplayCoroutine(
+                this,
                 _appScope,
                 _recording,
                 snapshotOptions,
                 _themeController,
                 encoder,
+                _cachedCityPrefab,
+                prefab => _cachedCityPrefab = prefab,
                 () => _cancelRequested,
                 OnRenderProgress,
                 OnRenderComplete));
@@ -531,8 +538,8 @@ namespace ReplayGif
 
             float sizeMb = result.EncodedBytes.Length / (1024f * 1024f);
             float durationSec = result.EncodedFrameCount / Mathf.Max(1f, result.FrameRate);
-            // Pure ASCII only (Helvetica Neue atlas does not include Unicode middle dot, multiplication sign, or tilde).
-            SetStatus($"{result.Width}x{result.Height}  |  {durationSec:F1}s  |  {sizeMb:F1} MB  (click preview to pause)");
+            // Pure ASCII characters supported by the Helvetica Neue TMP atlas (no '|', '~', middle dot, or multiplication sign).
+            SetStatus($"{result.Width}x{result.Height}  -  {durationSec:F1}s  -  {sizeMb:F1} MB  (click preview to pause)");
 
             if (result.PreviewFrames.Count > 0 && _previewImage != null)
             {
@@ -772,10 +779,10 @@ namespace ReplayGif
             GameObject titleObj = CreateRect("Title", topBar.transform, new Vector2(0f, 0.36f), new Vector2(0.75f, 1f), Vector2.zero, Vector2.zero);
             _titleText = CreateLabel(titleObj, $"{cityTitle} - Timelapse", 34f, FontStyles.Normal, TextAlignmentOptions.Left);
 
-            string subtitle = $"Day {days}  |  {_recording.InGameDurationSeconds / 60.0:F1} min run";
+            string subtitle = $"Day {days}  -  {_recording.InGameDurationSeconds / 60.0:F1} min run";
             if (_themeController != null && _themeController.IsColorblindActive)
             {
-                subtitle += "  |  Colorblind palette";
+                subtitle += "  -  Colorblind palette";
             }
 
             GameObject subObj = CreateRect("Subtitle", topBar.transform, new Vector2(0f, 0f), new Vector2(0.75f, 0.40f), Vector2.zero, Vector2.zero);
@@ -1208,6 +1215,19 @@ namespace ReplayGif
             }
 
             return fallback;
+        }
+    }
+
+    /// <summary>
+    /// Suppresses Mini Motorways' native menu Back action (Esc / controller B) while our GIF editor
+    /// overlay is open so pressing Esc closes only the GIF editor and never leaks to GameOverScreen.
+    /// </summary>
+    [HarmonyPatch(typeof(MotorwaysMenuNavigation), nameof(MotorwaysMenuNavigation.BackActivated))]
+    internal static class ReplayEditorBackActionGuardPatch
+    {
+        private static bool Prefix()
+        {
+            return ReplayGifEditorUI.ActiveInstance == null;
         }
     }
 }

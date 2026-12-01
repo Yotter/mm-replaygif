@@ -10,14 +10,17 @@ using HarmonyLib;
 using Motorways;
 using Motorways.Audio;
 using Motorways.Commands;
+using Motorways.Constants;
 using Motorways.Models;
 using Motorways.Themes;
+using Motorways.Utility;
 using Motorways.Views;
 using Motorways.Views.Trains;
 using Server;
 using Clock = Server.Clock;
 using UnityEngine;
 using Utils;
+using Utils.Geometry;
 
 namespace ReplayGif
 {
@@ -59,6 +62,11 @@ namespace ReplayGif
         private static readonly FieldInfo DestPinAnimatorField = AccessTools.Field(typeof(DestinationView), "_pinAnimatorToUse");
         private static readonly FieldInfo DestIsShowingPinsField = AccessTools.Field(typeof(DestinationView), "_isShowingPins");
         private static readonly FieldInfo PinAnimatorAnimatorField = AccessTools.Field(typeof(DestinationPinAnimatorView), "_animator");
+        private static readonly FieldInfo PinAnimatorTimerPinField = AccessTools.Field(typeof(DestinationPinAnimatorView), "_timerPin");
+        private static readonly FieldInfo PinAnimatorCooldownField = AccessTools.Field(typeof(DestinationPinAnimatorView), "_newPinCooldown");
+        private static readonly FieldInfo PinAnimatorPostponementField = AccessTools.Field(typeof(DestinationPinAnimatorView), "_newPinPostponement");
+        private static readonly MethodInfo PinAnimatorSetPinCountMethod = AccessTools.Method(typeof(DestinationPinAnimatorView), "SetPinCount", new[] { typeof(int) });
+        private static readonly FieldInfo TimerPinRendererField = AccessTools.Field(typeof(TimerPinView), "_timerRenderer");
         private static readonly FieldInfo PinViewAnimatorField = AccessTools.Field(typeof(DestinationPinView), "_animator");
         private static readonly FieldInfo PlayingBackSimJournalField = AccessTools.Field(typeof(MotorwaysGame), "_playingBackSimJournal");
         private static readonly FieldInfo ContainerNewCityField = AccessTools.Field(typeof(GameContainerScreen), "_newCity");
@@ -66,6 +74,12 @@ namespace ReplayGif
         private static readonly FieldInfo TrainTrailsField = AccessTools.Field(typeof(TrainView), "_trails");
         private static readonly FieldInfo TrailLineField = AccessTools.Field(typeof(VehicleTrailRenderer), "_line");
         private static readonly FieldInfo TrailLifetimeField = AccessTools.Field(typeof(VehicleTrailRenderer), "_lifetime");
+        private static readonly FieldInfo MotorwayEndEdgesField = AccessTools.Field(typeof(MotorwayGeometryInfo), "_motorwayEndEdges");
+        private static readonly FieldInfo MotorwayPolygonsField = AccessTools.Field(typeof(MotorwayGeometryInfo), "_motorwayPolygons");
+        private static readonly FieldInfo MotorwayBoundsField = AccessTools.Field(typeof(MotorwayGeometryInfo), "_motorwayBounds");
+        private static readonly FieldInfo DebugRenderSetManagerField = AccessTools.Field(typeof(MotorwaysGame), "_debugRenderSetManager");
+        private static readonly int BigPinActiveHash = Animator.StringToHash("BigPinActive");
+        private static readonly int InnerColorShaderId = Shader.PropertyToID("_InnerColor");
 
         // Guard flags for Harmony suppression patches during isolated replay execution.
         internal static MotorwaysGame ActiveReplayGame { get; private set; }
@@ -77,11 +91,14 @@ namespace ReplayGif
         private const int MaxPreviewDimension = 540;
 
         public static IEnumerator RenderReplayCoroutine(
+            MonoBehaviour coroutineHost,
             IScope appScope,
             RunRecording recording,
             ReplayRenderOptions options,
             ReplayThemeController themeController,
             IReplayEncoder encoder,
+            GameObject cachedCityPrefab,
+            Action<GameObject> onCityPrefabLoaded,
             Func<bool> isCancelled,
             Action<float, string, Texture2D> onProgress,
             Action<ReplayRenderResult> onComplete)
@@ -109,6 +126,8 @@ namespace ReplayGif
             MotorwaysGame replayGame = null;
             CityDefinition replayCityDef = null;
             List<IThemeComponent> cityThemeComponents = null;
+            Dictionary<GameObject, int> modifiedLayers = new Dictionary<GameObject, int>();
+            Dictionary<Transform, float> modifiedLocalZ = new Dictionary<Transform, float>();
             GameObject captureCamObj = null;
             RenderTexture captureRT = null;
             Texture2D captureTex = null;
@@ -125,6 +144,8 @@ namespace ReplayGif
             bool suspendedBaseGame = false;
             bool hidActiveCity = false;
             bool loggedTrailDiag = false;
+            bool loggedTimerPinDiag = false;
+            bool loggedSmallPinDiag = false;
 
             try
             {
@@ -160,9 +181,41 @@ namespace ReplayGif
                     hidActiveCity = true;
                 }
 
-                // 2. Instantiate a fresh CityDefinition prefab from the game's existing asset bundle.
+                // 2. Load the map prefab asynchronously via AssetBundleUtility.LoadPrefabAsync (matching GameStarter),
+                // which immediately calls AssetBundle.Unload(false) after loading so future runs on the same map
+                // never hit "AssetBundle can't be loaded because another AssetBundle with the same files is already loaded".
                 MapDefinition mapDef = recording.MapDefinition;
-                GameObject cityPrefab = AssetBundleUtility.LoadPrefab(mapDef.mapAssetBundle, mapDef.mapPrefabName);
+                GameObject cityPrefab = cachedCityPrefab;
+                if (cityPrefab == null)
+                {
+                    if (coroutineHost == null)
+                    {
+                        result.ErrorMessage = "Missing coroutine host to load city prefab.";
+                        yield break;
+                    }
+
+                    AssetBundleUtility.AsyncLoadResult cityLoader =
+                        AssetBundleUtility.LoadPrefabAsync(mapDef.mapAssetBundle, mapDef.mapPrefabName, coroutineHost);
+                    float loadWait = 0f;
+                    while (cityLoader != null && !cityLoader.HasValue && loadWait < 15f)
+                    {
+                        if (isCancelled != null && isCancelled())
+                        {
+                            result.Cancelled = true;
+                            yield break;
+                        }
+
+                        loadWait += Time.unscaledDeltaTime;
+                        yield return null;
+                    }
+
+                    cityPrefab = cityLoader?.asset as GameObject;
+                    if (cityPrefab != null)
+                    {
+                        onCityPrefabLoaded?.Invoke(cityPrefab);
+                    }
+                }
+
                 if (cityPrefab == null)
                 {
                     result.ErrorMessage = $"Could not load map prefab '{mapDef.mapPrefabName}'.";
@@ -384,8 +437,14 @@ namespace ReplayGif
                 // Initial view tick so Frame 0 buildings/terrain/trees appear cleanly.
                 tickInterval.Delta = 0.05f;
                 tickInterval.UnsyncedDelta = 0.05f;
+                EnsureMotorwayGeometryReady(replayViewClient, tickInterval);
                 replayViewClient.Tick(tickInterval, 0f);
                 ConfigureReplayViews(replayViewClient, options, activeTheme, resetTrails: true);
+
+                SimulationConstantsData simConstants = replayGame.Scope.Get<SimulationConstantsData>();
+                VisualConstantsData visualConstants = appScope.Get<VisualConstantsData>();
+                float gracePeriod = simConstants != null ? (float)simConstants.GracePeriodTime : 2f;
+                float minOvercrowdForBigPin = visualConstants != null ? visualConstants.MinOvercrowdingTimeBeforeTimerPin : 0.5f;
 
                 // 7. Step & capture each timelapse frame.
                 for (int frameIndex = 0; frameIndex < totalFrames; frameIndex++)
@@ -411,7 +470,7 @@ namespace ReplayGif
                         activeTheme,
                         tickInterval);
 
-                    // Enforce pip visibility, car/train trails, and instant headlights right before rendering.
+                    // Enforce car/train trails, headlights, and base pip/alert visibility.
                     ConfigureReplayViews(replayViewClient, options, activeTheme, resetTrails: false);
 
                     if (!loggedTrailDiag)
@@ -419,10 +478,22 @@ namespace ReplayGif
                         loggedTrailDiag = TryLogFirstVehicleTrailDiagnostics(replayViewClient);
                     }
 
-                    // Flush destination/pin animators slightly if needed so pin transitions are crisp.
+                    // Sync pin counts to exact simulation demand, flush pin/big-pin animators,
+                    // move unculled layer-5 pin renderers onto captureCam, snap big timer pins,
+                    // and then enforce OverflowOnly small-pin hiding so flushing never re-enables them.
                     if (options.PipMode != ReplayPipMode.None)
                     {
-                        UpdatePinAnimators(replayViewClient, 0.25f);
+                        UpdatePinAnimatorsAndTimers(
+                            replayViewClient,
+                            captureCam,
+                            options.PipMode,
+                            activeTheme,
+                            gracePeriod,
+                            minOvercrowdForBigPin,
+                            modifiedLayers,
+                            modifiedLocalZ,
+                            ref loggedTimerPinDiag,
+                            ref loggedSmallPinDiag);
                     }
 
                     // Render offscreen frame.
@@ -524,10 +595,36 @@ namespace ReplayGif
                     cityThemeComponents.Clear();
                 }
 
+                // Restore any layer or Z overrides on pooled replay views before releasing replayGame.
+                foreach (KeyValuePair<GameObject, int> entry in modifiedLayers)
+                {
+                    if (entry.Key != null)
+                    {
+                        entry.Key.layer = entry.Value;
+                    }
+                }
+                modifiedLayers.Clear();
+
+                foreach (KeyValuePair<Transform, float> entry in modifiedLocalZ)
+                {
+                    if (entry.Key != null)
+                    {
+                        Vector3 lp = entry.Key.localPosition;
+                        lp.z = entry.Value;
+                        entry.Key.localPosition = lp;
+                    }
+                }
+                modifiedLocalZ.Clear();
+
                 if (replayGame != null)
                 {
                     try
                     {
+                        if (replayCityDef != null && DebugRenderSetManagerField?.GetValue(replayGame) is IDebugRenderSetManager debugRenderMgr)
+                        {
+                            debugRenderMgr.Unregister(replayCityDef);
+                        }
+
                         replayGame.StopAudio();
                         replayGame.ClearPathfinder();
                         replayGame.Scope.ParentScope.Release(replayGame);
@@ -627,6 +724,7 @@ namespace ReplayGif
                 ConfigureReplayViews(viewClient, options, activeTheme, resetTrails: true);
                 tickInterval.Delta = 0.01f;
                 tickInterval.UnsyncedDelta = 0.01f;
+                EnsureMotorwayGeometryReady(viewClient, tickInterval);
                 viewClient.Tick(tickInterval, 0f);
                 ConfigureReplayViews(viewClient, options, activeTheme, resetTrails: false);
             }
@@ -649,6 +747,7 @@ namespace ReplayGif
                     float dt = (float)Math.Max(subStepDt, elapsed);
                     tickInterval.Delta = dt;
                     tickInterval.UnsyncedDelta = dt;
+                    EnsureMotorwayGeometryReady(viewClient, tickInterval);
                     viewClient.Tick(tickInterval, 0f);
                 }
 
@@ -826,16 +925,27 @@ namespace ReplayGif
                 return;
             }
 
-            if (pipMode == ReplayPipMode.All)
+            // IMPORTANT: Do NOT call dest.SetPinViewVisible(true) every frame!
+            // DestinationView.SetPinViewVisible(true) blindly enables EVERY Renderer under _pinAnimatorToUse,
+            // which force-enables TimerPinView's solid-white OutsideFlash overlay (sortingOrder=6) after
+            // BigPinIdle has already turned it off. Fresh/pooled DestinationViews already start with
+            // _isShowingPins == true and their exact prefab/animator renderer states intact.
+            DestinationPinAnimatorView pinAnimator = DestPinAnimatorField?.GetValue(dest) as DestinationPinAnimatorView;
+            if (pinAnimator == null)
             {
-                dest.SetPinViewVisible(true);
                 return;
             }
 
-            // ReplayPipMode.OverflowOnly:
-            // Show the big circular overflow timer pin, but hide all small demand pips (pins + overflowPins).
-            dest.SetPinViewVisible(true);
-            DestinationPinAnimatorView pinAnimator = DestPinAnimatorField?.GetValue(dest) as DestinationPinAnimatorView;
+            if (pipMode == ReplayPipMode.OverflowOnly)
+            {
+                HideSmallPinsOnAnimator(pinAnimator);
+            }
+
+            DestIsShowingPinsField?.SetValue(dest, true);
+        }
+
+        private static void HideSmallPinsOnAnimator(DestinationPinAnimatorView pinAnimator)
+        {
             if (pinAnimator == null)
             {
                 return;
@@ -856,8 +966,6 @@ namespace ReplayGif
                     SetPinRenderersEnabled(pinAnimator.overflowPins[i], false);
                 }
             }
-
-            DestIsShowingPinsField?.SetValue(dest, true);
         }
 
         private static void SetPinRenderersEnabled(DestinationPinView pin, bool enabled)
@@ -874,8 +982,111 @@ namespace ReplayGif
             }
         }
 
-        private static void UpdatePinAnimators(ViewClient viewClient, float stepSeconds)
+        private static void EnsureMotorwayGeometryReady(ViewClient viewClient, TimeInterval tickInterval)
         {
+            if (viewClient == null)
+            {
+                return;
+            }
+
+            bool hasAnyMotorway = false;
+            foreach (MotorwayView mv in viewClient.GetViews<MotorwayView>())
+            {
+                if (mv == null)
+                {
+                    continue;
+                }
+
+                hasAnyMotorway = true;
+                if (mv.Spline == null || mv.Spline.spline == null)
+                {
+                    try
+                    {
+                        mv.Tick(tickInterval, 0f);
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log?.LogWarning($"Pre-tick MotorwayView failed: {ex.Message}");
+                    }
+                }
+            }
+
+            if (!hasAnyMotorway)
+            {
+                return;
+            }
+
+            foreach (TilemapView tilemap in viewClient.GetViews<TilemapView>())
+            {
+                if (tilemap == null || tilemap.MotorwayGeometryInfo == null)
+                {
+                    continue;
+                }
+
+                EnsureGeometryInfoInitialized(tilemap.MotorwayGeometryInfo);
+                if (tilemap.MotorwayCount > 0 && tilemap.MotorwayGeometryInfo.EndEdges.Count < tilemap.MotorwayCount)
+                {
+                    try
+                    {
+                        tilemap.Tick(tickInterval, 0f);
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log?.LogWarning($"Pre-tick TilemapView failed: {ex.Message}");
+                    }
+
+                    EnsureGeometryInfoInitialized(tilemap.MotorwayGeometryInfo);
+                }
+            }
+        }
+
+        internal static void EnsureGeometryInfoInitialized(MotorwayGeometryInfo info)
+        {
+            if (info == null)
+            {
+                return;
+            }
+
+            if (info.EndEdges == null && MotorwayEndEdgesField != null)
+            {
+                MotorwayEndEdgesField.SetValue(info, new Dictionary<int, MotorwayGeometryInfo.MotorwayEndEdges>());
+            }
+
+            if (info.Polygons == null && MotorwayPolygonsField != null)
+            {
+                MotorwayPolygonsField.SetValue(info, new Dictionary<int, MotorwayPolygon>());
+            }
+
+            if (info.Bounds == null && MotorwayBoundsField != null)
+            {
+                MotorwayBoundsField.SetValue(info, new Dictionary<int, AxisAlignedBoundingBox>());
+            }
+        }
+
+        private static void UpdatePinAnimatorsAndTimers(
+            ViewClient viewClient,
+            Camera captureCam,
+            ReplayPipMode pipMode,
+            Theme activeTheme,
+            float gracePeriod,
+            float minOvercrowdForBigPin,
+            Dictionary<GameObject, int> modifiedLayers,
+            Dictionary<Transform, float> modifiedLocalZ,
+            ref bool loggedTimerPinDiag,
+            ref bool loggedSmallPinDiag)
+        {
+            // Ensure transient vehicle pickup PinViews (when showing All pips) are on a layer visible to captureCam.
+            if (pipMode == ReplayPipMode.All && captureCam != null)
+            {
+                foreach (PinView pv in viewClient.GetViews<PinView>())
+                {
+                    if (pv != null)
+                    {
+                        MoveUnculledRenderersToDefaultLayer(pv.gameObject, captureCam, modifiedLayers);
+                    }
+                }
+            }
+
             foreach (DestinationView dest in viewClient.GetViews<DestinationView>())
             {
                 if (dest == null)
@@ -889,17 +1100,58 @@ namespace ReplayGif
                     continue;
                 }
 
+                DestinationModel model = dest.Model;
+                float overcrowd = model != null ? model.GetMidStepOvercrowdingTime(0f) : 0f;
+                bool shouldShowBigPin = overcrowd > minOvercrowdForBigPin;
+
+                // 1. Sync BigPinActive state and flush main DestinationPinAnimatorView state machine
+                // in small 0.25s increments so BigPinAppear (1.67s) evaluates its OutsideFlash alpha fade
+                // (1.0 -> 0.0 at normT=0.6..0.9) before SquareBigPinIdle disables the Animator.
                 Animator mainAnim = PinAnimatorAnimatorField?.GetValue(pinAnimator) as Animator;
-                if (mainAnim != null && mainAnim.enabled)
+                bool bigPinChanged = false;
+                if (mainAnim != null)
                 {
-                    mainAnim.Update(stepSeconds);
+                    bool currentlyBig = mainAnim.GetBool(BigPinActiveHash);
+                    if (currentlyBig != shouldShowBigPin)
+                    {
+                        bigPinChanged = true;
+                        mainAnim.enabled = true;
+                        mainAnim.SetBool(BigPinActiveHash, shouldShowBigPin);
+                    }
+
+                    if (mainAnim.enabled)
+                    {
+                        FlushMainPinAnimator(mainAnim);
+                    }
                 }
 
+                // 2. Sync visible pin count directly to model.TotalDemand!
+                // During Phase 1 fast-forward (sim.Step() without viewClient.Tick()), vehicle arrivals
+                // immediately fire RemovePinForVehicleArrival() -> SetPinCount(_visiblePins - 1) and set
+                // a 2.0s postponement, driving _visiblePins deeply negative while Tick() isn't running.
+                if (model != null)
+                {
+                    PinAnimatorCooldownField?.SetValue(pinAnimator, 0f);
+                    PinAnimatorPostponementField?.SetValue(pinAnimator, 0f);
+
+                    int targetDemand = model.TotalDemand;
+                    if (pinAnimator.VisiblePinCount != targetDemand || bigPinChanged)
+                    {
+                        PinAnimatorSetPinCountMethod?.Invoke(pinAnimator, new object[] { targetDemand });
+                        if (mainAnim != null && pinAnimator.supportsPinCountParameter)
+                        {
+                            FlushMainPinAnimator(mainAnim);
+                        }
+                    }
+                }
+
+                // 3. Flush small pin animators in small 0.15s steps (with automatic Reset+Show recovery
+                // if a pooled/recycled pin ever gets stuck at zero scale while IsVisible == true).
                 if (pinAnimator.pins != null)
                 {
                     for (int i = 0; i < pinAnimator.pins.Count; i++)
                     {
-                        UpdatePinAnimator(pinAnimator.pins[i], stepSeconds);
+                        FlushSmallPinAnimator(pinAnimator.pins[i]);
                     }
                 }
 
@@ -907,13 +1159,200 @@ namespace ReplayGif
                 {
                     for (int i = 0; i < pinAnimator.overflowPins.Count; i++)
                     {
-                        UpdatePinAnimator(pinAnimator.overflowPins[i], stepSeconds);
+                        FlushSmallPinAnimator(pinAnimator.overflowPins[i]);
                     }
+                }
+
+                // Apply theme pin colors AFTER any small-pin Reset() recovery above.
+                if (activeTheme != null && dest.groupIndex >= 0)
+                {
+                    pinAnimator.SetPinColors(activeTheme.GetBuildingColor(dest.groupIndex, ThemeComponentGroupTarget.BuildingTop));
+                }
+
+                // 4. Mini Motorways places TimerPinView on Unity layer 5 (UI) so GameCamera.UICamera
+                // renders it sharp on top of the blurred GameOver city, while DefaultCamera.cullingMask
+                // excludes layer 5. Move only our isolated replay's unculled pin renderers onto
+                // DefaultLayerId so captureCam renders them without pulling HUD canvases in.
+                if (captureCam != null)
+                {
+                    MoveUnculledRenderersToDefaultLayer(pinAnimator.gameObject, captureCam, modifiedLayers);
+                }
+
+                // 5. Enforce OverflowOnly hiding AFTER flushing animators so small-pin animations
+                // can never re-enable small/overflow pips in OverflowOnly mode.
+                if (pipMode == ReplayPipMode.OverflowOnly)
+                {
+                    HideSmallPinsOnAnimator(pinAnimator);
+                }
+
+                // 6. Snap big timer pin progress, ensure OutsideFlash alpha is 0 when settled in BigPinIdle,
+                // and pull TimerPinView's Z cleanly in front of buildings (z=-0.60) and motorways (z=-6.0)
+                // so single-pass captureCam rendering matches GameCamera.UICamera's cleared depth buffer.
+                TimerPinView timerPin = PinAnimatorTimerPinField?.GetValue(pinAnimator) as TimerPinView;
+                if (shouldShowBigPin && timerPin != null && model != null)
+                {
+                    timerPin.SetTime(
+                        0f,
+                        overcrowd,
+                        dest.MaxOvercrowdingTime,
+                        gracePeriod,
+                        model.IsOvercrowding,
+                        TransitionStyle.Snap);
+
+                    Transform tpTransform = timerPin.transform;
+                    if (modifiedLocalZ != null && !modifiedLocalZ.ContainsKey(tpTransform))
+                    {
+                        modifiedLocalZ[tpTransform] = tpTransform.localPosition.z;
+                    }
+
+                    Vector3 tpLocal = tpTransform.localPosition;
+                    if (tpLocal.z > -7f)
+                    {
+                        tpLocal.z = -7f;
+                        tpTransform.localPosition = tpLocal;
+                    }
+
+                    // Belt-and-suspenders: once BigPinAppear has settled into BigPinIdle, make sure
+                    // OutsideFlash (Sprites/Default, ord=6) never lingers at non-zero alpha.
+                    Renderer[] timerRenderers = timerPin.GetComponentsInChildren<Renderer>(true);
+                    if (mainAnim == null || !mainAnim.enabled)
+                    {
+                        for (int i = 0; i < timerRenderers.Length; i++)
+                        {
+                            if (timerRenderers[i] is SpriteRenderer flashSr && flashSr.gameObject.name == "OutsideFlash" && flashSr.color.a > 0.001f)
+                            {
+                                Color fc = flashSr.color;
+                                fc.a = 0f;
+                                flashSr.color = fc;
+                            }
+                        }
+                    }
+
+                    if (!loggedTimerPinDiag)
+                    {
+                        loggedTimerPinDiag = true;
+                        MeshRenderer tr = TimerPinRendererField?.GetValue(timerPin) as MeshRenderer;
+                        string shaderName = tr != null && tr.sharedMaterial != null && tr.sharedMaterial.shader != null
+                            ? tr.sharedMaterial.shader.name
+                            : "null";
+                        int origLayer = (tr != null && modifiedLayers != null && modifiedLayers.TryGetValue(tr.gameObject, out int savedLayer))
+                            ? savedLayer
+                            : (tr != null ? tr.gameObject.layer : -1);
+                        float innerProg = tr != null && tr.material != null && tr.material.HasProperty("_InnerProgress")
+                            ? tr.material.GetFloat("_InnerProgress")
+                            : -1f;
+                        string innerCol = tr != null && tr.material != null && tr.material.HasProperty(InnerColorShaderId)
+                            ? tr.material.GetColor(InnerColorShaderId).ToString()
+                            : "none";
+                        var partSummaries = new List<string>(timerRenderers.Length);
+                        for (int i = 0; i < timerRenderers.Length; i++)
+                        {
+                            Renderer r = timerRenderers[i];
+                            if (r != null)
+                            {
+                                string s = r.sharedMaterial != null && r.sharedMaterial.shader != null ? r.sharedMaterial.shader.name : "null";
+                                string colStr = r is SpriteRenderer sr ? $",c=({sr.color.r:F2},{sr.color.g:F2},{sr.color.b:F2},{sr.color.a:F2})" : string.Empty;
+                                partSummaries.Add($"{r.gameObject.name}(L={r.gameObject.layer},ord={r.sortingOrder},en={r.enabled},act={r.gameObject.activeInHierarchy}{colStr},sh={s})");
+                            }
+                        }
+
+                        Plugin.Log?.LogInfo(
+                            $"TimerPin diag: overcrowd={overcrowd:F2}/{dest.MaxOvercrowdingTime:F1}, isOvercrowding={model.IsOvercrowding}, " +
+                            $"active={timerPin.gameObject.activeInHierarchy}, lossyScale={timerPin.transform.lossyScale}, pos={timerPin.transform.position}, " +
+                            $"camZ={(captureCam != null ? captureCam.transform.position.z : 0f):F1}, origLayer={origLayer}->curLayer={(tr != null ? tr.gameObject.layer : -1)}, " +
+                            $"sortingLayerId={(tr != null ? tr.sortingLayerID : -1)}, shader={shaderName}, innerProg={innerProg:F2}, innerCol={innerCol}, " +
+                            $"parts=[{string.Join(", ", partSummaries)}]");
+                    }
+                }
+                else if (!loggedSmallPinDiag && pipMode == ReplayPipMode.All && model != null && model.TotalDemand > 0 && !shouldShowBigPin && pinAnimator.pins != null && pinAnimator.pins.Count > 0)
+                {
+                    loggedSmallPinDiag = true;
+                    DestinationPinView firstPin = pinAnimator.pins[0];
+                    Renderer[] pRenderers = firstPin != null ? firstPin.GetComponentsInChildren<Renderer>(true) : Array.Empty<Renderer>();
+                    var pSummaries = new List<string>(pRenderers.Length);
+                    for (int i = 0; i < pRenderers.Length; i++)
+                    {
+                        Renderer r = pRenderers[i];
+                        if (r != null)
+                        {
+                            int origL = (modifiedLayers != null && modifiedLayers.TryGetValue(r.gameObject, out int sl)) ? sl : r.gameObject.layer;
+                            string colStr = r is SpriteRenderer sr ? $",a={sr.color.a:F2}" : string.Empty;
+                            pSummaries.Add($"{r.gameObject.name}(L={origL}->{r.gameObject.layer},sl={r.sortingLayerID},ord={r.sortingOrder},en={r.enabled},act={r.gameObject.activeInHierarchy},sc={r.transform.lossyScale.x:F2}{colStr})");
+                        }
+                    }
+
+                    Plugin.Log?.LogInfo(
+                        $"SmallPin diag: demand={model.TotalDemand}, visiblePins={pinAnimator.VisiblePinCount}, " +
+                        $"pin0Visible={(firstPin != null && firstPin.IsVisible)}, pin0Active={(firstPin != null && firstPin.gameObject.activeInHierarchy)}, " +
+                        $"parts=[{string.Join(", ", pSummaries)}]");
                 }
             }
         }
 
-        private static void UpdatePinAnimator(DestinationPinView pin, float stepSeconds)
+        private static void FlushMainPinAnimator(Animator mainAnim)
+        {
+            // Step in 0.25s increments (up to 3.0s total) rather than huge 2.0s jumps so intermediate
+            // keyframes in BigPinAppear (e.g. OutsideFlash fading from alpha 1.0 -> 0.0 at 0.6..0.9)
+            // are always evaluated before SquareBigPinIdle disables the Animator.
+            for (int flush = 0; flush < 12 && mainAnim.enabled; flush++)
+            {
+                if (mainAnim.gameObject.activeInHierarchy)
+                {
+                    mainAnim.Update(0.25f);
+                }
+            }
+        }
+
+        private static bool IsSmallPinStuckAtZeroScale(DestinationPinView pin)
+        {
+            if (pin == null)
+            {
+                return false;
+            }
+
+            Renderer[] renderers = pin.GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer r = renderers[i];
+                if (r != null && r.gameObject.name == "SPR_Pin_Small_BakedCol")
+                {
+                    return !r.gameObject.activeInHierarchy || r.transform.lossyScale.x < 0.05f;
+                }
+            }
+
+            return false;
+        }
+
+        private static void MoveUnculledRenderersToDefaultLayer(GameObject root, Camera captureCam, Dictionary<GameObject, int> modifiedLayers)
+        {
+            if (root == null || captureCam == null)
+            {
+                return;
+            }
+
+            Renderer[] renderers = root.GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer r = renderers[i];
+                if (r == null)
+                {
+                    continue;
+                }
+
+                int layer = r.gameObject.layer;
+                if ((captureCam.cullingMask & (1 << layer)) == 0)
+                {
+                    if (modifiedLayers != null && !modifiedLayers.ContainsKey(r.gameObject))
+                    {
+                        modifiedLayers[r.gameObject] = layer;
+                    }
+
+                    r.gameObject.layer = LayerConstants.DefaultLayerId;
+                }
+            }
+        }
+
+        private static void FlushSmallPinAnimator(DestinationPinView pin)
         {
             if (pin == null || !pin.gameObject.activeInHierarchy)
             {
@@ -921,9 +1360,30 @@ namespace ReplayGif
             }
 
             Animator anim = PinViewAnimatorField?.GetValue(pin) as Animator;
-            if (anim != null && anim.enabled)
+            if (anim == null)
             {
-                anim.Update(stepSeconds);
+                return;
+            }
+
+            if (anim.enabled)
+            {
+                for (int i = 0; i < 12 && anim.enabled; i++)
+                {
+                    anim.Update(0.15f);
+                }
+            }
+
+            // Safeguard for pooled/recycled pins: if pin.IsVisible is true but its visible sprites
+            // are still stuck at zero scale (e.g. from an incomplete prior transition before pool reuse),
+            // cleanly Reset + Show and step through Show -> IdleShown.
+            if (pin.IsVisible && IsSmallPinStuckAtZeroScale(pin))
+            {
+                pin.Reset();
+                pin.Show();
+                for (int i = 0; i < 12 && anim.enabled; i++)
+                {
+                    anim.Update(0.15f);
+                }
             }
         }
 
@@ -1094,6 +1554,59 @@ namespace ReplayGif
             }
 
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Ensures MotorwayGeometryInfo dictionaries are initialized to empty rather than null so
+    /// VehicleView.UpdateMotorwayInformation can never throw NullReferenceException before the first
+    /// TilemapView motorway depth-sort completes.
+    /// </summary>
+    [HarmonyPatch(typeof(MotorwayGeometryInfo), MethodType.Constructor, new[] { typeof(MotorwayVisualParameters) })]
+    internal static class MotorwayGeometryInfoInitPatch
+    {
+        private static void Postfix(MotorwayGeometryInfo __instance)
+        {
+            ReplayEngine.EnsureGeometryInfoInitialized(__instance);
+        }
+    }
+
+    /// <summary>
+    /// Prevents our isolated replay MotorwaysGame.Start() from overwriting the app-wide
+    /// PlayerActionController._gameScope with a temporary scope that will be disposed after rendering.
+    /// Leaving a disposed scope in _gameScope crashes MenuNavigationAction.CreateBackSelected and
+    /// prevents subsequent games from binding properly.
+    /// </summary>
+    [HarmonyPatch(typeof(PlayerActionController), nameof(PlayerActionController.SetGameScope))]
+    internal static class PlayerActionControllerReplayGuardPatch
+    {
+        private static bool Prefix()
+        {
+            return !ReplayEngine.IsReplaying;
+        }
+    }
+
+    /// <summary>
+    /// Prevents our isolated replay MotorwaysGame.Start() from mutating the app-wide controller state.
+    /// </summary>
+    [HarmonyPatch(typeof(MotorwaysInGameStateToggleController), nameof(MotorwaysInGameStateToggleController.SwitchToStateIfNeeded))]
+    internal static class StateToggleControllerReplayGuardPatch
+    {
+        private static bool Prefix()
+        {
+            return !ReplayEngine.IsReplaying;
+        }
+    }
+
+    /// <summary>
+    /// Prevents our isolated replay game from subscribing to controller connection events.
+    /// </summary>
+    [HarmonyPatch(typeof(Game), nameof(Game.OnGameStarted))]
+    internal static class GameOnGameStartedReplayGuardPatch
+    {
+        private static bool Prefix(Game __instance)
+        {
+            return !ReferenceEquals(__instance, ReplayEngine.ActiveReplayGame);
         }
     }
 }
