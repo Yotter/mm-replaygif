@@ -68,6 +68,7 @@ namespace ReplayGif
         private static readonly MethodInfo PinAnimatorSetPinCountMethod = AccessTools.Method(typeof(DestinationPinAnimatorView), "SetPinCount", new[] { typeof(int) });
         private static readonly FieldInfo TimerPinRendererField = AccessTools.Field(typeof(TimerPinView), "_timerRenderer");
         private static readonly FieldInfo PinViewAnimatorField = AccessTools.Field(typeof(DestinationPinView), "_animator");
+        private static readonly FieldInfo PinViewSpriteStatesField = AccessTools.Field(typeof(DestinationPinView), "_spriteRendererStates");
         private static readonly FieldInfo PlayingBackSimJournalField = AccessTools.Field(typeof(MotorwaysGame), "_playingBackSimJournal");
         private static readonly FieldInfo ContainerNewCityField = AccessTools.Field(typeof(GameContainerScreen), "_newCity");
         private static readonly FieldInfo VehicleTrailField = AccessTools.Field(typeof(VehicleView), "_trail");
@@ -620,6 +621,8 @@ namespace ReplayGif
                 {
                     try
                     {
+                        CleanDestinationPinsBeforeRelease(replayGame);
+
                         if (replayCityDef != null && DebugRenderSetManagerField?.GetValue(replayGame) is IDebugRenderSetManager debugRenderMgr)
                         {
                             debugRenderMgr.Unregister(replayCityDef);
@@ -1303,24 +1306,90 @@ namespace ReplayGif
             }
         }
 
-        private static bool IsSmallPinStuckAtZeroScale(DestinationPinView pin)
+        private static void RestoreSmallPinSpriteScales(DestinationPinView pin, bool forceActivateSprites)
         {
             if (pin == null)
             {
-                return false;
+                return;
             }
 
-            Renderer[] renderers = pin.GetComponentsInChildren<Renderer>(true);
-            for (int i = 0; i < renderers.Length; i++)
+            if (PinViewSpriteStatesField?.GetValue(pin) is List<SpriteRendererState> states)
             {
-                Renderer r = renderers[i];
-                if (r != null && r.gameObject.name == "SPR_Pin_Small_BakedCol")
+                for (int i = 0; i < states.Count; i++)
                 {
-                    return !r.gameObject.activeInHierarchy || r.transform.lossyScale.x < 0.05f;
+                    SpriteRendererState state = states[i];
+                    if (state?.spriteRenderer == null)
+                    {
+                        continue;
+                    }
+
+                    if (forceActivateSprites && !state.spriteRenderer.gameObject.activeSelf)
+                    {
+                        state.spriteRenderer.gameObject.SetActive(true);
+                    }
+
+                    // Cure Unity Mecanim Write Defaults poisoning: when a pooled DestinationView had
+                    // overflowed (BigPinActive=true scaling SPR_Pin_Small_BakedCol to 0) and then ran
+                    // DestinationPinAnimatorView.Reset() (Update(2f) skipping BigPinDisappear) before
+                    // SetActive(false)->SetActive(true), the pin Animator rebound its Write Defaults to
+                    // localScale=(0,0,1) and overwrites SPR_Pin_Small_BakedCol to 0 on every Show/IdleShown.
+                    Transform t = state.spriteRenderer.transform;
+                    if (state.scale.x > 0.05f && t.localScale.x < 0.05f)
+                    {
+                        t.localScale = state.scale;
+                    }
                 }
             }
+        }
 
-            return false;
+        private static void CleanDestinationPinsBeforeRelease(MotorwaysGame replayGame)
+        {
+            ViewClient viewClient = replayGame?.Scope?.Get<ViewClient>();
+            if (viewClient == null)
+            {
+                return;
+            }
+
+            foreach (DestinationView dest in viewClient.GetViews<DestinationView>())
+            {
+                if (dest == null)
+                {
+                    continue;
+                }
+
+                DestinationPinAnimatorView pinAnimator = DestPinAnimatorField?.GetValue(dest) as DestinationPinAnimatorView;
+                if (pinAnimator == null)
+                {
+                    continue;
+                }
+
+                // Gracefully step BigPinActive back to false in 0.25s increments BEFORE DestinationView.Reset()
+                // runs DestinationPinAnimatorView.Reset() (which jumps 2.0s at a time and skips BigPinDisappear),
+                // preventing pooled DestinationPinViews from ever getting Write-Defaults poisoned at scale 0!
+                Animator mainAnim = PinAnimatorAnimatorField?.GetValue(pinAnimator) as Animator;
+                if (mainAnim != null && pinAnimator.gameObject.activeInHierarchy && mainAnim.GetBool(BigPinActiveHash))
+                {
+                    mainAnim.enabled = true;
+                    mainAnim.SetBool(BigPinActiveHash, false);
+                    FlushMainPinAnimator(mainAnim);
+                }
+
+                if (pinAnimator.pins != null)
+                {
+                    for (int i = 0; i < pinAnimator.pins.Count; i++)
+                    {
+                        RestoreSmallPinSpriteScales(pinAnimator.pins[i], forceActivateSprites: false);
+                    }
+                }
+
+                if (pinAnimator.overflowPins != null)
+                {
+                    for (int i = 0; i < pinAnimator.overflowPins.Count; i++)
+                    {
+                        RestoreSmallPinSpriteScales(pinAnimator.overflowPins[i], forceActivateSprites: false);
+                    }
+                }
+            }
         }
 
         private static void MoveUnculledRenderersToDefaultLayer(GameObject root, Camera captureCam, Dictionary<GameObject, int> modifiedLayers)
@@ -1373,17 +1442,21 @@ namespace ReplayGif
                 }
             }
 
-            // Safeguard for pooled/recycled pins: if pin.IsVisible is true but its visible sprites
-            // are still stuck at zero scale (e.g. from an incomplete prior transition before pool reuse),
-            // cleanly Reset + Show and step through Show -> IdleShown.
-            if (pin.IsVisible && IsSmallPinStuckAtZeroScale(pin))
+            if (pin.IsVisible)
             {
-                pin.Reset();
-                pin.Show();
-                for (int i = 0; i < 12 && anim.enabled; i++)
+                // If the pin root itself is stuck at 0 scale while settled visible, Reset + Show cleanly.
+                if (!anim.enabled && pin.transform.localScale.x < 0.05f)
                 {
-                    anim.Update(0.15f);
+                    pin.Reset();
+                    pin.Show();
+                    for (int i = 0; i < 12 && anim.enabled; i++)
+                    {
+                        anim.Update(0.15f);
+                    }
                 }
+
+                // Restore any child SpriteRenderer localScale poisoned to 0 by pooled Animator Write Defaults.
+                RestoreSmallPinSpriteScales(pin, forceActivateSprites: true);
             }
         }
 
