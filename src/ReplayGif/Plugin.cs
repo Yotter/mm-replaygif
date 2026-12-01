@@ -11,7 +11,7 @@ namespace ReplayGif
     {
         public const string PluginGuid = "com.replaygif.minimotorways";
         public const string PluginName = "ReplayGif";
-        public const string PluginVersion = "0.1.0";
+        public const string PluginVersion = "0.2.0";
 
         internal static ManualLogSource Log { get; private set; }
         private Harmony _harmony;
@@ -21,11 +21,13 @@ namespace ReplayGif
             Log = Logger;
             _harmony = new Harmony(PluginGuid);
             _harmony.PatchAll();
-            Log.LogInfo($"{PluginName} v{PluginVersion} loaded and patches applied.");
+            Log.LogInfo($"{PluginName} v{PluginVersion} loaded — command log recorder and Game Over GIF editor active.");
         }
 
         private void OnDestroy()
         {
+            ReplayGifEditorUI.CloseIfOpen();
+            RunRecorder.Clear();
             _harmony?.UnpatchSelf();
         }
     }
