@@ -11,23 +11,43 @@ using UnityEngine.UI;
 namespace ReplayGif
 {
     /// <summary>
-    /// Central development/testing flags that can be toggled cleanly before release.
+    /// Central development/testing switch. Flipping DebugMode to false disables all
+    /// dev-only tools (10x fast-forward, leaderboard submission suppression, and local
+    /// stat/achievement recording suppression) from a single place.
     /// </summary>
     public static class ModDebugFlags
     {
         /// <summary>
-        /// Completely disables ALL leaderboard score submissions (live Steamworks uploads AND
-        /// offline unsubmitted-score queuing). Set to false when ready to re-enable leaderboards.
+        /// Single master toggle for all development/testing features:
+        /// - F6 10x debug fast-forward
+        /// - Suppressing all leaderboard score uploads and offline queues
+        /// - Suppressing persistent local stat &amp; achievement recording (while leaving
+        ///   current-run Game Over / Photo Mode / Replay stats intact)
         /// </summary>
-        public static bool DisableLeaderboardSubmission = true;
+        public static bool DebugMode = true;
 
-        /// <summary>
-        /// Debug testing option: press F6 in-game to toggle 10x gameplay simulation speedup so
-        /// runs can be tested rapidly without waiting. Set to false to disable for release builds.
-        /// </summary>
-        public static bool EnableDebugFastForward = true;
         public static KeyCode DebugFastForwardKey = KeyCode.F6;
         public static float DebugFastForwardMultiplier = 10f;
+    }
+
+    internal static class DebugStatSuppressionState
+    {
+        private static int _gameEndDepth;
+
+        public static bool IsInGameEnd => _gameEndDepth > 0;
+
+        public static void EnterGameEnd()
+        {
+            _gameEndDepth++;
+        }
+
+        public static void ExitGameEnd()
+        {
+            if (_gameEndDepth > 0)
+            {
+                _gameEndDepth--;
+            }
+        }
     }
 
     /// <summary>
@@ -50,7 +70,7 @@ namespace ReplayGif
 
         public static void Tick()
         {
-            if (!ModDebugFlags.EnableDebugFastForward)
+            if (!ModDebugFlags.DebugMode)
             {
                 if (_fastForwardEnabled)
                 {
@@ -292,21 +312,122 @@ namespace ReplayGif
         }
     }
 
-    // Automatically turn off debug fast-forward on Game End so Game Over animations stay normal speed.
+    // Automatically turn off debug fast-forward on Game End so Game Over animations stay normal speed,
+    // and track OnGameEnd scope so DebugMode can suppress GameOverCount mutation without affecting profile merges.
     [HarmonyPatch(typeof(MotorwaysGame), nameof(MotorwaysGame.OnGameEnd))]
     internal static class DebugFastForwardGameEndResetPatch
     {
         private static void Prefix(MotorwaysGame __instance)
         {
+            DebugStatSuppressionState.EnterGameEnd();
+
             if (!ReferenceEquals(__instance, ReplayEngine.ActiveReplayGame) && DebugFastForwardController.IsFastForwardActive)
             {
                 DebugFastForwardController.ForceDisable();
             }
         }
+
+        private static Exception Finalizer(Exception __exception)
+        {
+            DebugStatSuppressionState.ExitGameEnd();
+            return __exception;
+        }
     }
 
     // =========================================================================
-    // Leaderboard submission suppression patches (controlled by ModDebugFlags)
+    // Persistent stat & achievement suppression patches (controlled by DebugMode)
+    // Current-run displays (Game Over, Photo Mode, ReplayGif) read live simulation
+    // models (ScoreModel, ClockModel, UpgradeDatabaseModel) and remain unaffected.
+    // =========================================================================
+
+    [HarmonyPatch(typeof(GameRules), nameof(GameRules.RecordsGameStatistics))]
+    internal static class BlockGameRulesRecordsStatsPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (!ModDebugFlags.DebugMode)
+            {
+                return true;
+            }
+
+            __result = false;
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(MotorwaysGame), nameof(MotorwaysGame.RecordGameStatistics))]
+    internal static class BlockMotorwaysGameRecordStatsPatch
+    {
+        private static bool Prefix(GameEndReason? gameEndReason)
+        {
+            if (!ModDebugFlags.DebugMode)
+            {
+                return true;
+            }
+
+            Plugin.Log?.LogInfo(
+                $"Blocked MotorwaysGame.RecordGameStatistics(reason={gameEndReason}) [DebugMode=true].");
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ActivePlayer), nameof(ActivePlayer.RecordGameStatistics))]
+    internal static class BlockActivePlayerRecordStatsPatch
+    {
+        private static bool Prefix()
+        {
+            return !ModDebugFlags.DebugMode;
+        }
+    }
+
+    [HarmonyPatch(typeof(BaseExtendedUserProfile), nameof(BaseExtendedUserProfile.GameOverCount), MethodType.Setter)]
+    internal static class BlockGameOverCountIncrementPatch
+    {
+        private static bool Prefix()
+        {
+            if (!ModDebugFlags.DebugMode || !DebugStatSuppressionState.IsInGameEnd)
+            {
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(SteamworksApi), nameof(SteamworksApi.CompleteAchievement))]
+    internal static class BlockSteamworksCompleteAchievementPatch
+    {
+        private static bool Prefix(string name, ref bool __result)
+        {
+            if (!ModDebugFlags.DebugMode)
+            {
+                return true;
+            }
+
+            Plugin.Log?.LogInfo($"Blocked SteamworksApi.CompleteAchievement({name}) [DebugMode=true].");
+            __result = false;
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(SteamworksApi), nameof(SteamworksApi.IncrementStatistic))]
+    internal static class BlockSteamworksIncrementStatisticPatch
+    {
+        private static bool Prefix(string statisticId, int amount, ref bool __result)
+        {
+            if (!ModDebugFlags.DebugMode)
+            {
+                return true;
+            }
+
+            Plugin.Log?.LogInfo($"Blocked SteamworksApi.IncrementStatistic({statisticId}, {amount}) [DebugMode=true].");
+            __result = false;
+            return false;
+        }
+    }
+
+    // =========================================================================
+    // Leaderboard submission suppression patches (controlled by DebugMode)
     // =========================================================================
 
     [HarmonyPatch(typeof(LeaderboardService), nameof(LeaderboardService.SubmitScore))]
@@ -314,13 +435,13 @@ namespace ReplayGif
     {
         private static bool Prefix(LeaderboardId leaderboardId, int score, LeaderboardScoreState scoreState)
         {
-            if (!ModDebugFlags.DisableLeaderboardSubmission)
+            if (!ModDebugFlags.DebugMode)
             {
                 return true;
             }
 
             Plugin.Log?.LogInfo(
-                $"Blocked LeaderboardService.SubmitScore({leaderboardId}, score={score}, state={scoreState}) [DisableLeaderboardSubmission=true].");
+                $"Blocked LeaderboardService.SubmitScore({leaderboardId}, score={score}, state={scoreState}) [DebugMode=true].");
             return false;
         }
     }
@@ -330,13 +451,13 @@ namespace ReplayGif
     {
         private static bool Prefix(LeaderboardId leaderboardId, int score, LeaderboardScoreState scoreState, SubmitScoreRequestCompleted submitScoreRequestCompleted)
         {
-            if (!ModDebugFlags.DisableLeaderboardSubmission)
+            if (!ModDebugFlags.DebugMode)
             {
                 return true;
             }
 
             Plugin.Log?.LogInfo(
-                $"Blocked SteamworksLeaderboardBackend.SubmitScore({leaderboardId}, score={score}, state={scoreState}) [DisableLeaderboardSubmission=true].");
+                $"Blocked SteamworksLeaderboardBackend.SubmitScore({leaderboardId}, score={score}, state={scoreState}) [DebugMode=true].");
             submitScoreRequestCompleted?.Invoke(false);
             return false;
         }
@@ -347,13 +468,13 @@ namespace ReplayGif
     {
         private static bool Prefix(LeaderboardId leaderboardId, string leaderboardName, int score, LeaderboardScoreState scoreState, SubmitScoreRequestCompleted onCompleted)
         {
-            if (!ModDebugFlags.DisableLeaderboardSubmission)
+            if (!ModDebugFlags.DebugMode)
             {
                 return true;
             }
 
             Plugin.Log?.LogInfo(
-                $"Blocked SteamworksApi.SubmitScore({leaderboardName}, score={score}, state={scoreState}) [DisableLeaderboardSubmission=true].");
+                $"Blocked SteamworksApi.SubmitScore({leaderboardName}, score={score}, state={scoreState}) [DebugMode=true].");
             onCompleted?.Invoke(false);
             return false;
         }
@@ -364,13 +485,13 @@ namespace ReplayGif
     {
         private static bool Prefix(LeaderboardId leaderboardId, int scoreToSubmitLater, LeaderboardScoreState state)
         {
-            if (!ModDebugFlags.DisableLeaderboardSubmission)
+            if (!ModDebugFlags.DebugMode)
             {
                 return true;
             }
 
             Plugin.Log?.LogInfo(
-                $"Blocked LogUnsubmittedScore({leaderboardId}, score={scoreToSubmitLater}, state={state}) [DisableLeaderboardSubmission=true].");
+                $"Blocked LogUnsubmittedScore({leaderboardId}, score={scoreToSubmitLater}, state={state}) [DebugMode=true].");
             return false;
         }
     }
@@ -380,7 +501,7 @@ namespace ReplayGif
     {
         private static bool Prefix()
         {
-            return !ModDebugFlags.DisableLeaderboardSubmission;
+            return !ModDebugFlags.DebugMode;
         }
     }
 }

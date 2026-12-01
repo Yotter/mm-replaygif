@@ -23,7 +23,7 @@ namespace ReplayGif
             _harmony.PatchAll();
             Log.LogInfo(
                 $"{PluginName} v{PluginVersion} loaded — command log recorder and Game Over GIF editor active " +
-                $"(LeaderboardsDisabled={ModDebugFlags.DisableLeaderboardSubmission}, DebugFastForward={ModDebugFlags.EnableDebugFastForward}[{ModDebugFlags.DebugFastForwardKey}]).");
+                $"(DebugMode={ModDebugFlags.DebugMode}, FastForwardKey={ModDebugFlags.DebugFastForwardKey}).");
         }
 
         private void Update()
