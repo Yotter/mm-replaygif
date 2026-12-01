@@ -12,3 +12,8 @@ obj/
 
 # Local game decompilation reference
 decomp/
+
+# CLI test outputs & temporary artifacts
+tests/output/
+tests/tmp/
+*.gif

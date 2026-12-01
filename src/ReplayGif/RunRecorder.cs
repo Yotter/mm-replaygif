@@ -44,6 +44,16 @@ namespace ReplayGif
             _cachedClockModel = null;
         }
 
+        /// <summary>
+        /// Installs an externally loaded RunRecording (e.g., from a .mmreplay fixture during
+        /// automated testing or endgame UI iteration) as the active finalized recording.
+        /// </summary>
+        public static void LoadExternalRecording(RunRecording recording)
+        {
+            Clear();
+            CurrentRecording = recording;
+        }
+
         public static void BeginRecordingForGame(MotorwaysGame game, GameMode mode)
         {
             if (IsCreatingReplayGame || game == null || game.Simulation == null)

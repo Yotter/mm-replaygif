@@ -28,6 +28,50 @@ namespace ReplayGif
 
         public static ReplayGifEditorUI ActiveInstance { get; private set; }
 
+        internal bool TestIsRendering => _isRendering;
+        internal ReplayRenderResult TestCurrentResult => _currentResult;
+
+        internal void TestTriggerSpeed(ReplaySpeedPreset preset)
+        {
+            for (int i = 0; i < _speedPills.Count; i++)
+            {
+                if (_speedPills[i].Value == (int)preset && _speedPills[i].Button != null)
+                {
+                    _speedPills[i].Button.onClick.Invoke();
+                    return;
+                }
+            }
+        }
+
+        internal void TestTriggerPips(ReplayPipMode mode)
+        {
+            for (int i = 0; i < _pipPills.Count; i++)
+            {
+                if (_pipPills[i].Value == (int)mode && _pipPills[i].Button != null)
+                {
+                    _pipPills[i].Button.onClick.Invoke();
+                    return;
+                }
+            }
+        }
+
+        internal void TestTriggerTheme(ReplayThemeChoice choice)
+        {
+            for (int i = 0; i < _themePills.Count; i++)
+            {
+                if (_themePills[i].Value == (int)choice && _themePills[i].Button != null)
+                {
+                    _themePills[i].Button.onClick.Invoke();
+                    return;
+                }
+            }
+        }
+
+        internal void TestTriggerClose()
+        {
+            _closeButton?.onClick.Invoke();
+        }
+
         private GameOverScreen _gameOverScreen;
         private IScope _appScope;
         private RunRecording _recording;

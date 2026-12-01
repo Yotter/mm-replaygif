@@ -27,6 +27,7 @@ namespace ReplayGif
         public static bool DebugMode = true;
 
         public static KeyCode DebugFastForwardKey = KeyCode.F6;
+        public static KeyCode DebugSaveFixtureKey = KeyCode.F7;
         public static float DebugFastForwardMultiplier = 10f;
     }
 
@@ -58,6 +59,11 @@ namespace ReplayGif
                 }
 
                 return;
+            }
+
+            if (Input.GetKeyDown(ModDebugFlags.DebugSaveFixtureKey) && RunRecorder.HasValidRecording)
+            {
+                SaveCurrentRecordingAsFixture();
             }
 
             MotorwaysGame activePlayableGame = FindActivePlayableGame();
@@ -101,6 +107,38 @@ namespace ReplayGif
         public static void ForceDisable()
         {
             SetFastForward(false, null);
+        }
+
+        private static void SaveCurrentRecordingAsFixture()
+        {
+            try
+            {
+                RunRecording rec = RunRecorder.CurrentRecording;
+                if (rec == null || !rec.HasValidReplayData)
+                {
+                    return;
+                }
+
+                string dir = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),
+                    "Mini Motorways",
+                    "ReplayFixtures");
+                string filename = $"{rec.CityName}_{DateTime.Now:yyyyMMdd_HHmmss}.mmreplay";
+                string fullPath = System.IO.Path.Combine(dir, filename);
+
+                var meta = new RunFixtureMetadata
+                {
+                    Source = "human-recorded",
+                    FinalDay = Motorways.Models.ClockModel.SecondsToDays(rec.FinalSimTime),
+                    ReachedGameOver = rec.IsFinalized
+                };
+                ReplayFixtureIO.Save(fullPath, rec, meta);
+                Plugin.Log?.LogInfo($"Saved current run recording fixture -> '{fullPath}' ({rec.Commands.Count} commands).");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"Failed to save run fixture on {ModDebugFlags.DebugSaveFixtureKey}: {ex.Message}");
+            }
         }
 
         public static void Shutdown()

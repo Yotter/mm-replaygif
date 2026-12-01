@@ -15,6 +15,7 @@ using Motorways.Models;
 using Motorways.Themes;
 using Motorways.Utility;
 using Motorways.Views;
+using Motorways.Views.Boats;
 using Motorways.Views.Trains;
 using Server;
 using Clock = Server.Clock;
@@ -73,6 +74,9 @@ namespace ReplayGif
         private static readonly FieldInfo ContainerNewCityField = AccessTools.Field(typeof(GameContainerScreen), "_newCity");
         private static readonly FieldInfo VehicleTrailField = AccessTools.Field(typeof(VehicleView), "_trail");
         private static readonly FieldInfo TrainTrailsField = AccessTools.Field(typeof(TrainView), "_trails");
+        private static readonly FieldInfo BoatTrailComponentField = AccessTools.Field(typeof(BoatView), "_boatTrail");
+        private static readonly FieldInfo BoatTrailRendererField = AccessTools.Field(typeof(BoatTrail), "_boatTrailRenderer");
+        private static readonly MethodInfo BoatTrailUpdatePositionMethod = AccessTools.Method(typeof(BoatTrail), "UpdatePosition");
         private static readonly FieldInfo TrailLineField = AccessTools.Field(typeof(VehicleTrailRenderer), "_line");
         private static readonly FieldInfo TrailLifetimeField = AccessTools.Field(typeof(VehicleTrailRenderer), "_lifetime");
         private static readonly FieldInfo MotorwayEndEdgesField = AccessTools.Field(typeof(MotorwayGeometryInfo), "_motorwayEndEdges");
@@ -822,6 +826,34 @@ namespace ReplayGif
             }
         }
 
+        private static void ConfigureBoatTrail(BoatView boat, bool resetTrails)
+        {
+            BoatTrail boatTrail = BoatTrailComponentField?.GetValue(boat) as BoatTrail;
+            if (boatTrail == null)
+            {
+                return;
+            }
+
+            VehicleTrailRenderer trailRenderer = BoatTrailRendererField?.GetValue(boatTrail) as VehicleTrailRenderer;
+            if (trailRenderer != null && resetTrails)
+            {
+                bool wasEnabled = trailRenderer.enabled;
+                trailRenderer.enabled = false;
+                if (wasEnabled)
+                {
+                    trailRenderer.enabled = true;
+                }
+            }
+
+            // Ensure BoatTrail shader uniforms (_TrailTime, _TrailTimeEnd, _OverallOpacity)
+            // are updated before offscreen Camera.Render(), since MonoBehaviour.Update() does
+            // not run between sub-steps within a single Unity frame.
+            if (!resetTrails)
+            {
+                BoatTrailUpdatePositionMethod?.Invoke(boatTrail, null);
+            }
+        }
+
         private static void EnsureTrailsAndHeadlights(ViewClient viewClient, ReplayRenderOptions options, Theme activeTheme)
         {
             foreach (VehicleView vehicle in viewClient.GetViews<VehicleView>())
@@ -837,6 +869,14 @@ namespace ReplayGif
                 if (train != null)
                 {
                     ConfigureTrainTrails(train, options, activeTheme, resetTrails: false);
+                }
+            }
+
+            foreach (BoatView boat in viewClient.GetViews<BoatView>())
+            {
+                if (boat != null)
+                {
+                    ConfigureBoatTrail(boat, resetTrails: false);
                 }
             }
         }
@@ -884,6 +924,14 @@ namespace ReplayGif
                 if (train != null)
                 {
                     ConfigureTrainTrails(train, options, activeTheme, resetTrails);
+                }
+            }
+
+            foreach (BoatView boat in viewClient.GetViews<BoatView>())
+            {
+                if (boat != null)
+                {
+                    ConfigureBoatTrail(boat, resetTrails);
                 }
             }
 

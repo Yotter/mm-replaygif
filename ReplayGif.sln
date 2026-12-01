@@ -7,6 +7,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{827E0CD3-B72
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ReplayGif", "src\ReplayGif\ReplayGif.csproj", "{42219E9F-D44D-4CFC-8226-063E8671E07D}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "ReplayGifCli", "src\ReplayGifCli\ReplayGifCli.csproj", "{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -29,11 +31,24 @@ Global
 		{42219E9F-D44D-4CFC-8226-063E8671E07D}.Release|x64.Build.0 = Release|Any CPU
 		{42219E9F-D44D-4CFC-8226-063E8671E07D}.Release|x86.ActiveCfg = Release|Any CPU
 		{42219E9F-D44D-4CFC-8226-063E8671E07D}.Release|x86.Build.0 = Release|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Debug|x64.Build.0 = Debug|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Debug|x86.Build.0 = Debug|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Release|Any CPU.Build.0 = Release|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Release|x64.ActiveCfg = Release|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Release|x64.Build.0 = Release|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Release|x86.ActiveCfg = Release|Any CPU
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{42219E9F-D44D-4CFC-8226-063E8671E07D} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{CCA166A0-FD62-48A6-BC32-A2BD23EC5BD4} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal
