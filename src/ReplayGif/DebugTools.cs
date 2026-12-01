@@ -30,26 +30,6 @@ namespace ReplayGif
         public static float DebugFastForwardMultiplier = 10f;
     }
 
-    internal static class DebugStatSuppressionState
-    {
-        private static int _gameEndDepth;
-
-        public static bool IsInGameEnd => _gameEndDepth > 0;
-
-        public static void EnterGameEnd()
-        {
-            _gameEndDepth++;
-        }
-
-        public static void ExitGameEnd()
-        {
-            if (_gameEndDepth > 0)
-            {
-                _gameEndDepth--;
-            }
-        }
-    }
-
     /// <summary>
     /// Debug-only in-game fast-forward controller (F6 toggles 10x speed via MotorwaysGame.DebugTimescale)
     /// with a loud, unmistakable on-screen banner while active. Automatically turns off on Game Over,
@@ -312,25 +292,16 @@ namespace ReplayGif
         }
     }
 
-    // Automatically turn off debug fast-forward on Game End so Game Over animations stay normal speed,
-    // and track OnGameEnd scope so DebugMode can suppress GameOverCount mutation without affecting profile merges.
+    // Automatically turn off debug fast-forward on Game End so Game Over animations stay normal speed.
     [HarmonyPatch(typeof(MotorwaysGame), nameof(MotorwaysGame.OnGameEnd))]
     internal static class DebugFastForwardGameEndResetPatch
     {
         private static void Prefix(MotorwaysGame __instance)
         {
-            DebugStatSuppressionState.EnterGameEnd();
-
             if (!ReferenceEquals(__instance, ReplayEngine.ActiveReplayGame) && DebugFastForwardController.IsFastForwardActive)
             {
                 DebugFastForwardController.ForceDisable();
             }
-        }
-
-        private static Exception Finalizer(Exception __exception)
-        {
-            DebugStatSuppressionState.ExitGameEnd();
-            return __exception;
         }
     }
 
@@ -377,20 +348,6 @@ namespace ReplayGif
         private static bool Prefix()
         {
             return !ModDebugFlags.DebugMode;
-        }
-    }
-
-    [HarmonyPatch(typeof(BaseExtendedUserProfile), nameof(BaseExtendedUserProfile.GameOverCount), MethodType.Setter)]
-    internal static class BlockGameOverCountIncrementPatch
-    {
-        private static bool Prefix()
-        {
-            if (!ModDebugFlags.DebugMode || !DebugStatSuppressionState.IsInGameEnd)
-            {
-                return true;
-            }
-
-            return false;
         }
     }
 
