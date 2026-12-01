@@ -16,10 +16,10 @@ using Utils;
 namespace ReplayGif
 {
     /// <summary>
-    /// Minimalist timelapse GIF editor matching Mini Motorways' clean geometric aesthetic.
-    /// Allows configuring Speed (25x/75x/200x), Pips (None/Overflow/All), and Theme (Light/Dark/Standard,
-    /// respecting Colorblind palette if active), previews the rendered timelapse, and saves to the standard
-    /// Pictures\Mini Motorways directory via ISoftwareCapabilities.SaveGif.
+    /// Minimalist timelapse GIF editor styled in Mini Motorways' clean geometric design language:
+    /// blurred live-city backdrop (via GameCamera.AddBlurEffect), crisp 9-sliced rounded pill controls,
+    /// authentic game font & theme palette, live auto-updating preview when any option changes,
+    /// and saving to Pictures/Mini Motorways via ISoftwareCapabilities.SaveGif.
     /// </summary>
     public sealed class ReplayGifEditorUI : MonoBehaviour
     {
@@ -37,7 +37,8 @@ namespace ReplayGif
         private Coroutine _renderCoroutine;
         private bool _cancelRequested;
         private bool _isRendering;
-        private bool _settingsDirty;
+        private bool _restartRenderAfterCancel;
+        private bool _closeAfterCancel;
         private bool _isPlayingPreview;
         private int _previewIndex;
         private float _previewTimer;
@@ -45,14 +46,26 @@ namespace ReplayGif
 
         private bool _prevGameOverBlocksRaycasts;
         private bool _prevGameOverInteractable;
+        private float _prevGameOverAlpha = 1f;
         private bool _prevBlockGameInput;
+        private CameraBlurEffect _cameraBlurEffect;
+        private GameCamera _gameCamera;
+        private bool _cleanedUp;
+
+        // Procedural 9-slice rounded sprites (in-memory only, zero external asset files).
+        private readonly List<Texture2D> _proceduralTextures = new List<Texture2D>();
+        private readonly List<Sprite> _proceduralSprites = new List<Sprite>();
+        private Sprite _cardSprite;
+        private Sprite _pillSprite;
+        private Sprite _barSprite;
 
         // UI references
         private Canvas _canvas;
         private TMP_FontAsset _font;
-        private Image _backdropImage;
-        private Image _frameBorderImage;
-        private Image _previewBgImage;
+        private Material _fontSharedMaterial;
+        private Image _backdropVeil;
+        private Image _previewCardBg;
+        private Image _previewInnerBg;
         private RawImage _previewImage;
         private AspectRatioFitter _previewAspectFitter;
         private Image _progressTrackImage;
@@ -64,23 +77,20 @@ namespace ReplayGif
         private TextMeshProUGUI _toastText;
         private float _toastTimer;
 
-        private Button _renderButton;
-        private TextMeshProUGUI _renderButtonLabel;
-        private Image _renderButtonBg;
-
-        private Button _saveButton;
-        private TextMeshProUGUI _saveButtonLabel;
-        private Image _saveButtonBg;
+        private Button _primaryActionButton;
+        private TextMeshProUGUI _primaryActionLabel;
+        private Image _primaryActionBg;
 
         private Button _closeButton;
         private TextMeshProUGUI _closeButtonLabel;
         private Image _closeButtonBg;
 
+        private Image _dockBg;
+        private readonly List<Image> _segmentTrackBgs = new List<Image>();
         private readonly List<PillButton> _speedPills = new List<PillButton>();
         private readonly List<PillButton> _pipPills = new List<PillButton>();
         private readonly List<PillButton> _themePills = new List<PillButton>();
         private readonly List<TextMeshProUGUI> _sectionLabels = new List<TextMeshProUGUI>();
-        private Image _controlBarBg;
 
         private sealed class PillButton
         {
@@ -113,7 +123,7 @@ namespace ReplayGif
         {
             if (ActiveInstance != null)
             {
-                ActiveInstance.Close();
+                ActiveInstance.RequestClose(immediate: true);
             }
         }
 
@@ -123,14 +133,25 @@ namespace ReplayGif
             _appScope = appScope;
             _recording = recording;
 
-            // Lock underlying GameOverScreen interaction while editor is open.
+            // Hide and lock underlying GameOverScreen cleanly while editor is open so the blurred city
+            // behind the editor is uncluttered (restored verbatim on Close).
             var cg = GameOverCanvasGroupField?.GetValue(_gameOverScreen) as DelegateCanvasGroup;
             if (cg != null && cg.CanvasGroup != null)
             {
                 _prevGameOverBlocksRaycasts = cg.CanvasGroup.blocksRaycasts;
                 _prevGameOverInteractable = cg.CanvasGroup.interactable;
+                _prevGameOverAlpha = cg.Alpha;
                 cg.SetBlocksRaycasts(false);
                 cg.SetInteractable(false);
+                cg.Alpha = 0f;
+            }
+
+            // Add native Mini Motorways frosted camera blur behind the editor.
+            _gameCamera = _appScope.Get<GameCamera>();
+            if (_gameCamera != null)
+            {
+                _cameraBlurEffect = new CameraBlurEffect(this, 1f, 1f, -1f, -1f);
+                _gameCamera.AddBlurEffect(_cameraBlurEffect);
             }
 
             InputState inputState = _appScope.Get<InputState>();
@@ -148,32 +169,104 @@ namespace ReplayGif
                 ThemeChoice = _themeController.InitialChoice
             };
 
-            _font = ResolveGameFont();
+            ResolveGameFont();
+            CreateProceduralRoundedSprites();
             BuildMinimalistUI();
             ApplyEditorPalette();
             RefreshSelectionVisuals();
             UpdateDurationHint();
 
-            // Automatically render the initial preview with default settings.
+            // Automatically render initial preview with default settings.
             StartRender();
         }
 
-        private TMP_FontAsset ResolveGameFont()
+        private void ResolveGameFont()
         {
-            if (_gameOverScreen != null && _gameOverScreen.textTitle != null && _gameOverScreen.textTitle.TextField != null)
+            TMP_Text sourceText = null;
+            if (_gameOverScreen != null)
             {
-                return _gameOverScreen.textTitle.TextField.font;
+                if (_gameOverScreen.restartButtonText != null && _gameOverScreen.restartButtonText.TextField != null)
+                {
+                    sourceText = _gameOverScreen.restartButtonText.TextField;
+                }
+                else if (_gameOverScreen.textLineOne != null && _gameOverScreen.textLineOne.TextField != null)
+                {
+                    sourceText = _gameOverScreen.textLineOne.TextField;
+                }
+                else if (_gameOverScreen.textTitle != null && _gameOverScreen.textTitle.TextField != null)
+                {
+                    sourceText = _gameOverScreen.textTitle.TextField;
+                }
             }
 
-            TMP_Text anyText = FindObjectOfType<TMP_Text>();
-            return anyText != null ? anyText.font : null;
+            if (sourceText == null)
+            {
+                sourceText = FindObjectOfType<TMP_Text>();
+            }
+
+            if (sourceText != null)
+            {
+                _font = sourceText.font;
+                _fontSharedMaterial = sourceText.fontSharedMaterial;
+            }
+        }
+
+        private void CreateProceduralRoundedSprites()
+        {
+            _cardSprite = CreateRoundedRectSprite(96, 24);
+            _pillSprite = CreateRoundedRectSprite(64, 24);
+            _barSprite = CreateRoundedRectSprite(32, 12);
+        }
+
+        private Sprite CreateRoundedRectSprite(int size, int radius)
+        {
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+
+            var pixels = new Color32[size * size];
+            float half = size * 0.5f;
+            float r = Mathf.Clamp(radius, 2f, half - 1f);
+            float innerHalf = half - r;
+
+            for (int y = 0; y < size; y++)
+            {
+                float py = y + 0.5f - half;
+                float dy = Mathf.Max(Mathf.Abs(py) - innerHalf, 0f);
+                for (int x = 0; x < size; x++)
+                {
+                    float px = x + 0.5f - half;
+                    float dx = Mathf.Max(Mathf.Abs(px) - innerHalf, 0f);
+                    float dist = Mathf.Sqrt(dx * dx + dy * dy) - r;
+                    // Smooth 1px anti-aliased edge
+                    float alpha = Mathf.Clamp01(0.5f - dist);
+                    byte a = (byte)Mathf.RoundToInt(alpha * 255f);
+                    pixels[y * size + x] = new Color32(255, 255, 255, a);
+                }
+            }
+
+            tex.SetPixels32(pixels);
+            tex.Apply(false, true);
+            _proceduralTextures.Add(tex);
+
+            Vector4 border = new Vector4(radius, radius, radius, radius);
+            Sprite sprite = Sprite.Create(
+                tex,
+                new Rect(0f, 0f, size, size),
+                new Vector2(0.5f, 0.5f),
+                100f,
+                0,
+                SpriteMeshType.FullRect,
+                border);
+            _proceduralSprites.Add(sprite);
+            return sprite;
         }
 
         private void Update()
         {
             if (Input.GetKeyDown(KeyCode.Escape))
             {
-                Close();
+                RequestClose(immediate: false);
                 return;
             }
 
@@ -211,16 +304,25 @@ namespace ReplayGif
             }
         }
 
-        private void Close()
+        private void RequestClose(bool immediate)
         {
-            if (_isRendering)
+            if (_isRendering && !immediate)
+            {
+                // Cooperative 1-frame cancel so ReplayEngine.finally ALWAYS executes cleanly
+                // (restoring GameCamera, city visibility, and freeing native GIF encoder buffers).
+                _cancelRequested = true;
+                _restartRenderAfterCancel = false;
+                _closeAfterCancel = true;
+                SetStatus("Closing...");
+                return;
+            }
+
+            if (_isRendering && _renderCoroutine != null)
             {
                 _cancelRequested = true;
-                if (_renderCoroutine != null)
-                {
-                    StopCoroutine(_renderCoroutine);
-                    _renderCoroutine = null;
-                }
+                StopCoroutine(_renderCoroutine);
+                _renderCoroutine = null;
+                _isRendering = false;
             }
 
             CleanupResources();
@@ -229,6 +331,13 @@ namespace ReplayGif
 
         private void CleanupResources()
         {
+            if (_cleanedUp)
+            {
+                return;
+            }
+
+            _cleanedUp = true;
+
             if (_currentResult != null)
             {
                 _currentResult.DestroyPreviewTextures();
@@ -241,15 +350,33 @@ namespace ReplayGif
                 _themeController = null;
             }
 
+            if (_gameCamera != null && _cameraBlurEffect != null)
+            {
+                try
+                {
+                    _gameCamera.RemoveBlurEffect(_cameraBlurEffect);
+                }
+                catch
+                {
+                    // Ignore if already removed.
+                }
+
+                _cameraBlurEffect = null;
+            }
+
+            _gameCamera = null;
+
             if (_gameOverScreen != null)
             {
                 var cg = GameOverCanvasGroupField?.GetValue(_gameOverScreen) as DelegateCanvasGroup;
                 if (cg != null)
                 {
+                    cg.Alpha = _prevGameOverAlpha;
                     cg.SetBlocksRaycasts(_prevGameOverBlocksRaycasts);
                     cg.SetInteractable(_prevGameOverInteractable);
                 }
 
+                GameOverReplayButtonManager.SyncVisibility(_gameOverScreen, true);
                 _gameOverScreen = null;
             }
 
@@ -263,11 +390,43 @@ namespace ReplayGif
 
                 _appScope = null;
             }
+
+            for (int i = 0; i < _proceduralSprites.Count; i++)
+            {
+                if (_proceduralSprites[i] != null)
+                {
+                    Destroy(_proceduralSprites[i]);
+                }
+            }
+            _proceduralSprites.Clear();
+
+            for (int i = 0; i < _proceduralTextures.Count; i++)
+            {
+                if (_proceduralTextures[i] != null)
+                {
+                    Destroy(_proceduralTextures[i]);
+                }
+            }
+            _proceduralTextures.Clear();
+        }
+
+        private void RequestRender()
+        {
+            if (_isRendering)
+            {
+                // Cancel current render cooperatively; OnRenderComplete will immediately kick off the new render.
+                _cancelRequested = true;
+                _restartRenderAfterCancel = true;
+                SetStatus("Updating preview...");
+                return;
+            }
+
+            StartRender();
         }
 
         private void StartRender()
         {
-            if (_isRendering)
+            if (_isRendering || _cleanedUp)
             {
                 return;
             }
@@ -279,14 +438,14 @@ namespace ReplayGif
             }
 
             _cancelRequested = false;
+            _restartRenderAfterCancel = false;
             _isRendering = true;
-            _settingsDirty = false;
             _isPlayingPreview = false;
             _previewIndex = 0;
             _previewTimer = 0f;
 
             SetProgress(0f);
-            SetStatus("Preparing timelapse...");
+            SetStatus("Rendering timelapse...");
             RefreshActionButtons();
 
             // Decoupled encoder instantiation (swap GifReplayEncoder for Mp4ReplayEncoder later).
@@ -309,6 +468,7 @@ namespace ReplayGif
             if (_isRendering)
             {
                 _cancelRequested = true;
+                _restartRenderAfterCancel = false;
                 SetStatus("Cancelling...");
             }
         }
@@ -334,11 +494,26 @@ namespace ReplayGif
             _renderCoroutine = null;
             _isRendering = false;
 
+            if (_closeAfterCancel)
+            {
+                result?.DestroyPreviewTextures();
+                CleanupResources();
+                Destroy(gameObject);
+                return;
+            }
+
+            if (_restartRenderAfterCancel)
+            {
+                result?.DestroyPreviewTextures();
+                _restartRenderAfterCancel = false;
+                StartRender();
+                return;
+            }
+
             if (result == null || result.Cancelled)
             {
                 SetProgress(0f);
-                SetStatus("Cancelled — press Render to generate");
-                _settingsDirty = true;
+                SetStatus("Render cancelled - pick an option or click Render.");
                 RefreshActionButtons();
                 return;
             }
@@ -347,7 +522,6 @@ namespace ReplayGif
             {
                 SetProgress(0f);
                 SetStatus($"Error: {result.ErrorMessage ?? "Render failed."}");
-                _settingsDirty = true;
                 RefreshActionButtons();
                 return;
             }
@@ -357,7 +531,8 @@ namespace ReplayGif
 
             float sizeMb = result.EncodedBytes.Length / (1024f * 1024f);
             float durationSec = result.EncodedFrameCount / Mathf.Max(1f, result.FrameRate);
-            SetStatus($"{result.Width}×{result.Height} · {durationSec:F1}s · {sizeMb:F1} MB  (click preview to pause)");
+            // Pure ASCII only (Helvetica Neue atlas does not include Unicode middle dot, multiplication sign, or tilde).
+            SetStatus($"{result.Width}x{result.Height}  |  {durationSec:F1}s  |  {sizeMb:F1} MB  (click preview to pause)");
 
             if (result.PreviewFrames.Count > 0 && _previewImage != null)
             {
@@ -374,6 +549,23 @@ namespace ReplayGif
             }
 
             RefreshActionButtons();
+        }
+
+        private void OnPrimaryActionClicked()
+        {
+            if (_isRendering)
+            {
+                CancelRender();
+                return;
+            }
+
+            if (_currentResult == null || !_currentResult.Succeeded || _currentResult.EncodedBytes == null)
+            {
+                StartRender();
+                return;
+            }
+
+            OnSaveClicked();
         }
 
         private void OnSaveClicked()
@@ -399,18 +591,18 @@ namespace ReplayGif
 
                 if (saved)
                 {
-                    ShowToast($"Saved GIF to Pictures\\{folderName}");
-                    Plugin.Log?.LogInfo($"Saved timelapse GIF ({_currentResult.EncodedBytes.Length} bytes) for '{tag}' to Pictures\\{folderName}.");
+                    ShowToast($"Saved to Pictures/{folderName}");
+                    Plugin.Log?.LogInfo($"Saved timelapse GIF ({_currentResult.EncodedBytes.Length} bytes) for '{tag}' to Pictures/{folderName}.");
                 }
                 else
                 {
-                    ShowToast("Failed to save GIF — check folder permissions.");
+                    ShowToast("Failed to save GIF - check folder permissions.");
                     Plugin.Log?.LogWarning($"SaveGif returned false for '{tag}'.");
                 }
             }
             catch (Exception ex)
             {
-                ShowToast("Error saving GIF — see BepInEx log.");
+                ShowToast("Error saving GIF - see BepInEx log.");
                 Plugin.Log?.LogError($"Exception saving GIF: {ex}");
             }
         }
@@ -468,44 +660,41 @@ namespace ReplayGif
 
         private void OnSpeedSelected(ReplaySpeedPreset preset)
         {
-            if (_isRendering || _options.SpeedPreset == preset)
+            if (_options.SpeedPreset == preset)
             {
                 return;
             }
 
             _options.SpeedPreset = preset;
-            _settingsDirty = true;
             RefreshSelectionVisuals();
             UpdateDurationHint();
-            RefreshActionButtons();
+            RequestRender();
         }
 
         private void OnPipModeSelected(ReplayPipMode mode)
         {
-            if (_isRendering || _options.PipMode == mode)
+            if (_options.PipMode == mode)
             {
                 return;
             }
 
             _options.PipMode = mode;
-            _settingsDirty = true;
             RefreshSelectionVisuals();
-            RefreshActionButtons();
+            RequestRender();
         }
 
         private void OnThemeSelected(ReplayThemeChoice choice)
         {
-            if (_isRendering || _options.ThemeChoice == choice)
+            if (_options.ThemeChoice == choice)
             {
                 return;
             }
 
             _options.ThemeChoice = choice;
-            _settingsDirty = true;
             _themeController?.Apply(choice);
             ApplyEditorPalette();
             RefreshSelectionVisuals();
-            RefreshActionButtons();
+            RequestRender();
         }
 
         private void OnPreviewClicked()
@@ -516,7 +705,7 @@ namespace ReplayGif
             }
 
             _isPlayingPreview = !_isPlayingPreview;
-            ShowToast(_isPlayingPreview ? "Playing preview" : "Paused preview");
+            ShowToast(_isPlayingPreview ? "Playing" : "Paused");
         }
 
         private void UpdateDurationHint()
@@ -527,7 +716,7 @@ namespace ReplayGif
             }
 
             float estSec = _recording.EstimateOutputDurationSeconds(_options.SpeedMultiplier);
-            _durationHintText.text = $"~{estSec:F1}s";
+            _durationHintText.text = $"{estSec:F1}s";
         }
 
         private void SetProgress(float progress)
@@ -571,48 +760,48 @@ namespace ReplayGif
 
             gameObject.AddComponent<GraphicRaycaster>();
 
-            // Full-screen solid minimalist backdrop
-            GameObject backdropObj = CreateRect("Backdrop", transform, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
-            _backdropImage = backdropObj.AddComponent<Image>();
+            // Soft translucent theme veil over the blurred live city (matching Mini Motorways menu overlays).
+            GameObject backdropObj = CreateRect("BackdropVeil", transform, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
+            _backdropVeil = backdropObj.AddComponent<Image>();
 
             // Top bar
-            GameObject topBar = CreateRect("TopBar", backdropObj.transform, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(64f, -96f), new Vector2(-64f, -24f));
+            GameObject topBar = CreateRect("TopBar", backdropObj.transform, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(72f, -96f), new Vector2(-72f, -28f));
 
             string cityTitle = GetLocalizedCityName();
             int days = ClockModel.SecondsToDays(_recording.FinalSimTime);
-            GameObject titleObj = CreateRect("Title", topBar.transform, new Vector2(0f, 0.38f), new Vector2(0.75f, 1f), Vector2.zero, Vector2.zero);
-            _titleText = CreateLabel(titleObj, $"{cityTitle} — Timelapse", 34f, FontStyles.Bold, TextAlignmentOptions.Left);
+            GameObject titleObj = CreateRect("Title", topBar.transform, new Vector2(0f, 0.36f), new Vector2(0.75f, 1f), Vector2.zero, Vector2.zero);
+            _titleText = CreateLabel(titleObj, $"{cityTitle} - Timelapse", 34f, FontStyles.Normal, TextAlignmentOptions.Left);
 
-            string subtitle = $"Day {days} · {_recording.InGameDurationSeconds / 60.0:F1} min run";
+            string subtitle = $"Day {days}  |  {_recording.InGameDurationSeconds / 60.0:F1} min run";
             if (_themeController != null && _themeController.IsColorblindActive)
             {
-                subtitle += " · Colorblind palette active";
+                subtitle += "  |  Colorblind palette";
             }
 
-            GameObject subObj = CreateRect("Subtitle", topBar.transform, new Vector2(0f, 0f), new Vector2(0.75f, 0.42f), Vector2.zero, Vector2.zero);
-            _subtitleText = CreateLabel(subObj, subtitle, 19f, FontStyles.Normal, TextAlignmentOptions.Left);
+            GameObject subObj = CreateRect("Subtitle", topBar.transform, new Vector2(0f, 0f), new Vector2(0.75f, 0.40f), Vector2.zero, Vector2.zero);
+            _subtitleText = CreateLabel(subObj, subtitle, 18f, FontStyles.Normal, TextAlignmentOptions.Left);
 
-            // Top-right Close / Back button
-            GameObject closeObj = CreateRect("CloseButton", topBar.transform, new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(-130f, -24f), new Vector2(0f, 24f));
-            _closeButton = CreateStyledButton(closeObj, "Back", 20f, out _closeButtonBg, out _closeButtonLabel);
-            _closeButton.onClick.AddListener(Close);
+            // Top-right rounded Back pill button
+            GameObject closeObj = CreateRect("CloseButton", topBar.transform, new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(-126f, -24f), new Vector2(0f, 24f));
+            _closeButton = CreatePillButton(closeObj, "Back", 19f, out _closeButtonBg, out _closeButtonLabel);
+            _closeButton.onClick.AddListener(() => RequestClose(immediate: false));
 
-            // Center framed preview container
-            GameObject previewContainer = CreateRect(
-                "PreviewContainer",
+            // Center Polaroid/print-style matted preview card with rounded corners
+            GameObject previewCard = CreateRect(
+                "PreviewCard",
                 backdropObj.transform,
-                new Vector2(0.08f, 0.21f),
-                new Vector2(0.92f, 0.87f),
+                new Vector2(0.09f, 0.21f),
+                new Vector2(0.91f, 0.875f),
                 Vector2.zero,
                 Vector2.zero);
+            _previewCardBg = previewCard.AddComponent<Image>();
+            ApplySlicedSprite(_previewCardBg, _cardSprite);
 
-            GameObject borderObj = CreateRect("PreviewBorder", previewContainer.transform, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
-            _frameBorderImage = borderObj.AddComponent<Image>();
+            GameObject innerBgObj = CreateRect("PreviewInner", previewCard.transform, Vector2.zero, Vector2.one, new Vector2(16f, 22f), new Vector2(-16f, -16f));
+            _previewInnerBg = innerBgObj.AddComponent<Image>();
+            ApplySlicedSprite(_previewInnerBg, _barSprite);
 
-            GameObject innerBgObj = CreateRect("PreviewBg", borderObj.transform, Vector2.zero, Vector2.one, new Vector2(4f, 4f), new Vector2(-4f, -4f));
-            _previewBgImage = innerBgObj.AddComponent<Image>();
-
-            GameObject rawObj = CreateRect("PreviewImage", innerBgObj.transform, Vector2.zero, Vector2.one, new Vector2(12f, 12f), new Vector2(-12f, -12f));
+            GameObject rawObj = CreateRect("PreviewImage", innerBgObj.transform, Vector2.zero, Vector2.one, new Vector2(4f, 4f), new Vector2(-4f, -4f));
             _previewImage = rawObj.AddComponent<RawImage>();
             _previewImage.color = new Color(1f, 1f, 1f, 0f);
             _previewAspectFitter = rawObj.AddComponent<AspectRatioFitter>();
@@ -623,47 +812,50 @@ namespace ReplayGif
             previewClickBtn.transition = Selectable.Transition.None;
             previewClickBtn.onClick.AddListener(OnPreviewClicked);
 
-            // Thin minimalist progress bar directly underneath preview
+            // Thin rounded progress bar embedded cleanly along bottom edge of preview card
             GameObject progTrack = CreateRect(
                 "ProgressTrack",
-                backdropObj.transform,
-                new Vector2(0.08f, 0.193f),
-                new Vector2(0.92f, 0.200f),
-                Vector2.zero,
-                Vector2.zero);
+                previewCard.transform,
+                new Vector2(0f, 0f),
+                new Vector2(1f, 0f),
+                new Vector2(20f, 8f),
+                new Vector2(-20f, 15f));
             _progressTrackImage = progTrack.AddComponent<Image>();
+            ApplySlicedSprite(_progressTrackImage, _barSprite);
 
             GameObject progFill = CreateRect("ProgressFill", progTrack.transform, Vector2.zero, new Vector2(0f, 1f), Vector2.zero, Vector2.zero);
             _progressFillImage = progFill.AddComponent<Image>();
+            ApplySlicedSprite(_progressFillImage, _barSprite);
 
-            // Status line + Toast line right below progress bar
+            // Clean status + toast row right beneath preview card
             GameObject statusRow = CreateRect(
                 "StatusRow",
                 backdropObj.transform,
-                new Vector2(0.08f, 0.145f),
-                new Vector2(0.92f, 0.188f),
+                new Vector2(0.09f, 0.162f),
+                new Vector2(0.91f, 0.202f),
                 Vector2.zero,
                 Vector2.zero);
 
-            GameObject statusObj = CreateRect("StatusText", statusRow.transform, new Vector2(0f, 0f), new Vector2(0.65f, 1f), Vector2.zero, Vector2.zero);
-            _statusText = CreateLabel(statusObj, string.Empty, 18f, FontStyles.Normal, TextAlignmentOptions.Left);
+            GameObject statusObj = CreateRect("StatusText", statusRow.transform, new Vector2(0f, 0f), new Vector2(0.68f, 1f), Vector2.zero, Vector2.zero);
+            _statusText = CreateLabel(statusObj, string.Empty, 17f, FontStyles.Normal, TextAlignmentOptions.Left);
 
-            GameObject toastObj = CreateRect("ToastText", statusRow.transform, new Vector2(0.65f, 0f), new Vector2(1f, 1f), Vector2.zero, Vector2.zero);
-            _toastText = CreateLabel(toastObj, string.Empty, 18f, FontStyles.Bold, TextAlignmentOptions.Right);
+            GameObject toastObj = CreateRect("ToastText", statusRow.transform, new Vector2(0.68f, 0f), new Vector2(1f, 1f), Vector2.zero, Vector2.zero);
+            _toastText = CreateLabel(toastObj, string.Empty, 17f, FontStyles.Normal, TextAlignmentOptions.Right);
 
-            // Bottom minimalist control bar
-            GameObject controlBar = CreateRect(
-                "ControlBar",
+            // Floating rounded bottom control dock
+            GameObject dockObj = CreateRect(
+                "ControlDock",
                 backdropObj.transform,
-                new Vector2(0.08f, 0.035f),
-                new Vector2(0.92f, 0.140f),
+                new Vector2(0.09f, 0.038f),
+                new Vector2(0.91f, 0.152f),
                 Vector2.zero,
                 Vector2.zero);
-            _controlBarBg = controlBar.AddComponent<Image>();
+            _dockBg = dockObj.AddComponent<Image>();
+            ApplySlicedSprite(_dockBg, _cardSprite);
 
-            var barLayout = controlBar.AddComponent<HorizontalLayoutGroup>();
-            barLayout.padding = new RectOffset(24, 24, 14, 14);
-            barLayout.spacing = 28f;
+            var barLayout = dockObj.AddComponent<HorizontalLayoutGroup>();
+            barLayout.padding = new RectOffset(28, 28, 16, 16);
+            barLayout.spacing = 26f;
             barLayout.childAlignment = TextAnchor.MiddleLeft;
             barLayout.childForceExpandWidth = false;
             barLayout.childForceExpandHeight = true;
@@ -671,59 +863,40 @@ namespace ReplayGif
             barLayout.childControlHeight = true;
 
             // Group 1: Speed (25x | 75x | 200x)
-            Transform speedGroup = CreateOptionGroup(controlBar.transform, "SPEED", 310f, out _durationHintText);
+            Transform speedGroup = CreateSegmentedGroup(dockObj.transform, "SPEED", 310f, out _durationHintText);
             AddPill(speedGroup, _speedPills, ReplaySpeedPreset.Slow25x.GetLabel(), (int)ReplaySpeedPreset.Slow25x, () => OnSpeedSelected(ReplaySpeedPreset.Slow25x));
             AddPill(speedGroup, _speedPills, ReplaySpeedPreset.Medium75x.GetLabel(), (int)ReplaySpeedPreset.Medium75x, () => OnSpeedSelected(ReplaySpeedPreset.Medium75x));
             AddPill(speedGroup, _speedPills, ReplaySpeedPreset.Fast200x.GetLabel(), (int)ReplaySpeedPreset.Fast200x, () => OnSpeedSelected(ReplaySpeedPreset.Fast200x));
 
             // Group 2: Pips (None | Overflow | All)
-            Transform pipGroup = CreateOptionGroup(controlBar.transform, "PIPS", 340f, out _);
+            Transform pipGroup = CreateSegmentedGroup(dockObj.transform, "PIPS", 340f, out _);
             AddPill(pipGroup, _pipPills, ReplayPipMode.None.GetLabel(), (int)ReplayPipMode.None, () => OnPipModeSelected(ReplayPipMode.None));
             AddPill(pipGroup, _pipPills, ReplayPipMode.OverflowOnly.GetLabel(), (int)ReplayPipMode.OverflowOnly, () => OnPipModeSelected(ReplayPipMode.OverflowOnly));
             AddPill(pipGroup, _pipPills, ReplayPipMode.All.GetLabel(), (int)ReplayPipMode.All, () => OnPipModeSelected(ReplayPipMode.All));
 
             // Group 3: Theme (Light | Dark | Standard)
-            Transform themeGroup = CreateOptionGroup(controlBar.transform, "THEME", 340f, out _);
+            Transform themeGroup = CreateSegmentedGroup(dockObj.transform, "THEME", 340f, out _);
             AddPill(themeGroup, _themePills, ReplayThemeChoice.Light.GetLabel(), (int)ReplayThemeChoice.Light, () => OnThemeSelected(ReplayThemeChoice.Light));
             AddPill(themeGroup, _themePills, ReplayThemeChoice.Dark.GetLabel(), (int)ReplayThemeChoice.Dark, () => OnThemeSelected(ReplayThemeChoice.Dark));
             AddPill(themeGroup, _themePills, ReplayThemeChoice.Standard.GetLabel(), (int)ReplayThemeChoice.Standard, () => OnThemeSelected(ReplayThemeChoice.Standard));
 
-            // Flexible spacer pushing Render & Save buttons cleanly to the right
+            // Flexible spacer pushing Save GIF button cleanly to the right
             GameObject spacer = new GameObject("Spacer");
-            spacer.transform.SetParent(controlBar.transform, false);
+            spacer.transform.SetParent(dockObj.transform, false);
             var spacerLE = spacer.AddComponent<LayoutElement>();
             spacerLE.flexibleWidth = 1f;
 
-            // Render / Cancel button
-            GameObject renderBtnObj = new GameObject("RenderButton");
-            renderBtnObj.transform.SetParent(controlBar.transform, false);
-            var renderLE = renderBtnObj.AddComponent<LayoutElement>();
-            renderLE.preferredWidth = 155f;
-            renderLE.preferredHeight = 52f;
-            _renderButton = CreateStyledButton(renderBtnObj, "Render", 20f, out _renderButtonBg, out _renderButtonLabel);
-            _renderButton.onClick.AddListener(() =>
-            {
-                if (_isRendering)
-                {
-                    CancelRender();
-                }
-                else
-                {
-                    StartRender();
-                }
-            });
-
-            // Save GIF button
-            GameObject saveBtnObj = new GameObject("SaveButton");
-            saveBtnObj.transform.SetParent(controlBar.transform, false);
-            var saveLE = saveBtnObj.AddComponent<LayoutElement>();
-            saveLE.preferredWidth = 175f;
-            saveLE.preferredHeight = 52f;
-            _saveButton = CreateStyledButton(saveBtnObj, "Save GIF", 20f, out _saveButtonBg, out _saveButtonLabel);
-            _saveButton.onClick.AddListener(OnSaveClicked);
+            // Primary action pill button (Save GIF / Cancel while rendering)
+            GameObject primaryBtnObj = new GameObject("PrimaryActionButton");
+            primaryBtnObj.transform.SetParent(dockObj.transform, false);
+            var primaryLE = primaryBtnObj.AddComponent<LayoutElement>();
+            primaryLE.preferredWidth = 190f;
+            primaryLE.preferredHeight = 52f;
+            _primaryActionButton = CreatePillButton(primaryBtnObj, "Save GIF", 20f, out _primaryActionBg, out _primaryActionLabel);
+            _primaryActionButton.onClick.AddListener(OnPrimaryActionClicked);
         }
 
-        private Transform CreateOptionGroup(Transform parent, string title, float width, out TextMeshProUGUI rightHint)
+        private Transform CreateSegmentedGroup(Transform parent, string title, float width, out TextMeshProUGUI rightHint)
         {
             GameObject groupObj = new GameObject($"Group_{title}");
             groupObj.transform.SetParent(parent, false);
@@ -743,13 +916,15 @@ namespace ReplayGif
             headerLE.preferredHeight = 22f;
 
             var hHeader = headerRow.AddComponent<HorizontalLayoutGroup>();
+            hHeader.padding = new RectOffset(6, 6, 0, 0);
             hHeader.childControlWidth = true;
             hHeader.childControlHeight = true;
             hHeader.childForceExpandWidth = true;
 
             GameObject lblObj = new GameObject("Label");
             lblObj.transform.SetParent(headerRow.transform, false);
-            TextMeshProUGUI lbl = CreateLabel(lblObj, title, 14f, FontStyles.Bold, TextAlignmentOptions.Left);
+            TextMeshProUGUI lbl = CreateLabel(lblObj, title, 13f, FontStyles.Normal, TextAlignmentOptions.Left);
+            lbl.characterSpacing = 6f;
             _sectionLabels.Add(lbl);
 
             rightHint = null;
@@ -761,19 +936,24 @@ namespace ReplayGif
                 _sectionLabels.Add(rightHint);
             }
 
-            GameObject rowObj = new GameObject("Buttons");
-            rowObj.transform.SetParent(groupObj.transform, false);
-            var rowLE = rowObj.AddComponent<LayoutElement>();
-            rowLE.preferredHeight = 44f;
+            // Rounded recessed pill track holding the 3 options cleanly
+            GameObject trackObj = new GameObject("SegmentTrack");
+            trackObj.transform.SetParent(groupObj.transform, false);
+            var trackLE = trackObj.AddComponent<LayoutElement>();
+            trackLE.preferredHeight = 46f;
+            Image trackBg = trackObj.AddComponent<Image>();
+            ApplySlicedSprite(trackBg, _pillSprite);
+            _segmentTrackBgs.Add(trackBg);
 
-            var hLayout = rowObj.AddComponent<HorizontalLayoutGroup>();
-            hLayout.spacing = 8f;
+            var hLayout = trackObj.AddComponent<HorizontalLayoutGroup>();
+            hLayout.padding = new RectOffset(4, 4, 4, 4);
+            hLayout.spacing = 4f;
             hLayout.childControlWidth = true;
             hLayout.childControlHeight = true;
             hLayout.childForceExpandWidth = true;
             hLayout.childForceExpandHeight = true;
 
-            return rowObj.transform;
+            return trackObj.transform;
         }
 
         private void AddPill(Transform parent, List<PillButton> list, string text, int value, Action onClick)
@@ -781,7 +961,7 @@ namespace ReplayGif
             GameObject obj = new GameObject($"Pill_{text}");
             obj.transform.SetParent(parent, false);
 
-            Button btn = CreateStyledButton(obj, text, 17f, out Image bg, out TextMeshProUGUI label);
+            Button btn = CreatePillButton(obj, text, 17f, out Image bg, out TextMeshProUGUI label);
             btn.onClick.AddListener(() => onClick());
 
             list.Add(new PillButton
@@ -793,23 +973,36 @@ namespace ReplayGif
             });
         }
 
-        private Button CreateStyledButton(GameObject obj, string text, float fontSize, out Image bg, out TextMeshProUGUI label)
+        private Button CreatePillButton(GameObject obj, string text, float fontSize, out Image bg, out TextMeshProUGUI label)
         {
             bg = obj.AddComponent<Image>();
+            ApplySlicedSprite(bg, _pillSprite);
+
             Button btn = obj.AddComponent<Button>();
             btn.targetGraphic = bg;
 
             ColorBlock cb = btn.colors;
             cb.normalColor = Color.white;
-            cb.highlightedColor = new Color(0.92f, 0.92f, 0.92f, 1f);
-            cb.pressedColor = new Color(0.82f, 0.82f, 0.82f, 1f);
-            cb.disabledColor = new Color(0.75f, 0.75f, 0.75f, 0.45f);
+            cb.highlightedColor = new Color(0.94f, 0.94f, 0.94f, 1f);
+            cb.pressedColor = new Color(0.86f, 0.86f, 0.86f, 1f);
+            cb.disabledColor = new Color(0.85f, 0.85f, 0.85f, 0.55f);
+            cb.fadeDuration = 0.08f;
             btn.colors = cb;
 
-            GameObject lblObj = CreateRect("Label", obj.transform, Vector2.zero, Vector2.one, new Vector2(8f, 4f), new Vector2(-8f, -4f));
-            label = CreateLabel(lblObj, text, fontSize, FontStyles.Bold, TextAlignmentOptions.Center);
+            GameObject lblObj = CreateRect("Label", obj.transform, Vector2.zero, Vector2.one, new Vector2(10f, 4f), new Vector2(-10f, -4f));
+            label = CreateLabel(lblObj, text, fontSize, FontStyles.Normal, TextAlignmentOptions.Center);
             label.raycastTarget = false;
             return btn;
+        }
+
+        private static void ApplySlicedSprite(Image image, Sprite sprite)
+        {
+            if (image != null && sprite != null)
+            {
+                image.sprite = sprite;
+                image.type = Image.Type.Sliced;
+                image.pixelsPerUnitMultiplier = 1f;
+            }
         }
 
         private TextMeshProUGUI CreateLabel(GameObject obj, string text, float size, FontStyles style, TextAlignmentOptions alignment)
@@ -818,6 +1011,10 @@ namespace ReplayGif
             if (_font != null)
             {
                 tmp.font = _font;
+                if (_fontSharedMaterial != null)
+                {
+                    tmp.fontSharedMaterial = _fontSharedMaterial;
+                }
             }
 
             tmp.text = text;
@@ -846,35 +1043,65 @@ namespace ReplayGif
             bool isDark = _options.ThemeChoice == ReplayThemeChoice.Dark;
             Theme theme = _themeController?.GetCurrentTheme();
 
-            Color bg = TryGetThemeColor(theme, ThemedMaterialType.Land, isDark ? new Color(0.11f, 0.12f, 0.14f) : new Color(0.95f, 0.94f, 0.91f));
-            Color surface = isDark ? Color.Lerp(bg, Color.white, 0.08f) : Color.Lerp(bg, Color.black, 0.05f);
-            Color border = isDark ? new Color(1f, 1f, 1f, 0.16f) : new Color(0f, 0f, 0f, 0.14f);
-            Color fg = isDark ? new Color(0.94f, 0.94f, 0.92f) : new Color(0.16f, 0.17f, 0.19f);
-            Color muted = isDark ? new Color(0.70f, 0.72f, 0.75f) : new Color(0.42f, 0.44f, 0.47f);
+            // Pull authentic Mini Motorways menu colors from the active Theme.
+            Color land = TryGetThemeColor(theme, ThemedMaterialType.Land, isDark ? new Color(0.12f, 0.13f, 0.15f) : new Color(0.95f, 0.94f, 0.91f));
+            Color cardSurface = TryGetThemeColor(theme, ThemedMaterialType.PrimaryMenu, isDark ? new Color(0.16f, 0.17f, 0.20f) : new Color(0.98f, 0.97f, 0.95f));
+            Color trackSurface = TryGetThemeColor(theme, ThemedMaterialType.SecondaryMenu, isDark ? new Color(0.11f, 0.12f, 0.14f) : new Color(0.90f, 0.89f, 0.86f));
+            Color primaryText = TryGetThemeColor(theme, ThemedMaterialType.PrimaryText, isDark ? new Color(0.94f, 0.94f, 0.92f) : new Color(0.18f, 0.19f, 0.21f));
+            Color secondaryText = TryGetThemeColor(theme, ThemedMaterialType.SecondaryText, isDark ? new Color(0.68f, 0.70f, 0.74f) : new Color(0.45f, 0.47f, 0.50f));
             Color accent = TryGetThemeColor(theme, ThemedMaterialType.TrafficLightGreen, new Color(0.24f, 0.67f, 0.56f));
 
-            if (_backdropImage != null) _backdropImage.color = new Color(bg.r, bg.g, bg.b, 0.98f);
-            if (_frameBorderImage != null) _frameBorderImage.color = border;
-            if (_previewBgImage != null) _previewBgImage.color = bg;
-            if (_controlBarBg != null) _controlBarBg.color = surface;
-            if (_progressTrackImage != null) _progressTrackImage.color = border;
+            // Ensure good luminance separation between cardSurface and trackSurface on all map themes.
+            if (ColorDistance(cardSurface, trackSurface) < 0.12f)
+            {
+                trackSurface = isDark
+                    ? Color.Lerp(cardSurface, Color.black, 0.28f)
+                    : Color.Lerp(cardSurface, Color.black, 0.08f);
+            }
+
+            // Ensure primaryText always has crisp contrast against cardSurface.
+            if (ColorDistance(primaryText, cardSurface) < 0.35f)
+            {
+                primaryText = isDark ? new Color(0.94f, 0.94f, 0.92f) : new Color(0.16f, 0.17f, 0.19f);
+                secondaryText = isDark ? new Color(0.70f, 0.72f, 0.75f) : new Color(0.44f, 0.46f, 0.49f);
+            }
+
+            // Soft translucent veil letting the GameCamera frosted blur show through naturally.
+            if (_backdropVeil != null)
+            {
+                _backdropVeil.color = new Color(land.r, land.g, land.b, isDark ? 0.62f : 0.55f);
+            }
+
+            if (_previewCardBg != null) _previewCardBg.color = new Color(cardSurface.r, cardSurface.g, cardSurface.b, 0.96f);
+            if (_previewInnerBg != null) _previewInnerBg.color = land;
+            if (_dockBg != null) _dockBg.color = new Color(cardSurface.r, cardSurface.g, cardSurface.b, 0.96f);
+
+            for (int i = 0; i < _segmentTrackBgs.Count; i++)
+            {
+                if (_segmentTrackBgs[i] != null)
+                {
+                    _segmentTrackBgs[i].color = trackSurface;
+                }
+            }
+
+            if (_progressTrackImage != null) _progressTrackImage.color = trackSurface;
             if (_progressFillImage != null) _progressFillImage.color = accent;
 
-            if (_titleText != null) _titleText.color = fg;
-            if (_subtitleText != null) _subtitleText.color = muted;
-            if (_statusText != null) _statusText.color = muted;
+            if (_titleText != null) _titleText.color = primaryText;
+            if (_subtitleText != null) _subtitleText.color = secondaryText;
+            if (_statusText != null) _statusText.color = primaryText;
             if (_toastText != null) _toastText.color = accent;
 
             for (int i = 0; i < _sectionLabels.Count; i++)
             {
                 if (_sectionLabels[i] != null)
                 {
-                    _sectionLabels[i].color = muted;
+                    _sectionLabels[i].color = secondaryText;
                 }
             }
 
-            if (_closeButtonBg != null) _closeButtonBg.color = surface;
-            if (_closeButtonLabel != null) _closeButtonLabel.color = fg;
+            if (_closeButtonBg != null) _closeButtonBg.color = new Color(cardSurface.r, cardSurface.g, cardSurface.b, 0.94f);
+            if (_closeButtonLabel != null) _closeButtonLabel.color = primaryText;
 
             RefreshSelectionVisuals();
             RefreshActionButtons();
@@ -884,18 +1111,25 @@ namespace ReplayGif
         {
             bool isDark = _options.ThemeChoice == ReplayThemeChoice.Dark;
             Theme theme = _themeController?.GetCurrentTheme();
-            Color activeBg = isDark ? new Color(0.92f, 0.92f, 0.90f) : new Color(0.18f, 0.20f, 0.23f);
-            Color activeFg = isDark ? new Color(0.12f, 0.13f, 0.15f) : new Color(0.97f, 0.97f, 0.96f);
-            Color inactiveBg = isDark ? new Color(1f, 1f, 1f, 0.10f) : new Color(0f, 0f, 0f, 0.07f);
-            Color inactiveFg = isDark ? new Color(0.86f, 0.87f, 0.89f) : new Color(0.22f, 0.24f, 0.27f);
-            _ = theme;
+
+            Color primaryText = TryGetThemeColor(theme, ThemedMaterialType.PrimaryText, isDark ? new Color(0.94f, 0.94f, 0.92f) : new Color(0.18f, 0.19f, 0.21f));
+            Color cardSurface = TryGetThemeColor(theme, ThemedMaterialType.PrimaryMenu, isDark ? new Color(0.16f, 0.17f, 0.20f) : new Color(0.98f, 0.97f, 0.95f));
+            if (ColorDistance(primaryText, cardSurface) < 0.35f)
+            {
+                primaryText = isDark ? new Color(0.94f, 0.94f, 0.92f) : new Color(0.16f, 0.17f, 0.19f);
+            }
+
+            Color activeBg = primaryText;
+            Color activeFg = isDark ? new Color(0.12f, 0.13f, 0.15f) : new Color(0.98f, 0.98f, 0.97f);
+            Color inactiveBg = new Color(0f, 0f, 0f, 0f);
+            Color inactiveFg = primaryText;
 
             ApplyPillStates(_speedPills, (int)_options.SpeedPreset, activeBg, activeFg, inactiveBg, inactiveFg);
             ApplyPillStates(_pipPills, (int)_options.PipMode, activeBg, activeFg, inactiveBg, inactiveFg);
             ApplyPillStates(_themePills, (int)_options.ThemeChoice, activeBg, activeFg, inactiveBg, inactiveFg);
         }
 
-        private void ApplyPillStates(List<PillButton> pills, int selectedVal, Color activeBg, Color activeFg, Color inactiveBg, Color inactiveFg)
+        private static void ApplyPillStates(List<PillButton> pills, int selectedVal, Color activeBg, Color activeFg, Color inactiveBg, Color inactiveFg)
         {
             for (int i = 0; i < pills.Count; i++)
             {
@@ -903,7 +1137,8 @@ namespace ReplayGif
                 bool selected = pill.Value == selectedVal;
                 pill.Background.color = selected ? activeBg : inactiveBg;
                 pill.Label.color = selected ? activeFg : inactiveFg;
-                pill.Button.interactable = !_isRendering;
+                // Keep pills always responsive so switching options mid-render immediately restarts cleanly.
+                pill.Button.interactable = true;
             }
         }
 
@@ -913,44 +1148,43 @@ namespace ReplayGif
             Theme theme = _themeController?.GetCurrentTheme();
             Color accent = TryGetThemeColor(theme, ThemedMaterialType.TrafficLightGreen, new Color(0.24f, 0.67f, 0.56f));
             Color warn = TryGetThemeColor(theme, ThemedMaterialType.TrafficLightRed, new Color(0.84f, 0.30f, 0.28f));
-            Color neutralBg = isDark ? new Color(1f, 1f, 1f, 0.12f) : new Color(0f, 0f, 0f, 0.09f);
+            Color neutralBg = isDark ? new Color(1f, 1f, 1f, 0.14f) : new Color(0f, 0f, 0f, 0.10f);
             Color neutralFg = isDark ? new Color(0.92f, 0.92f, 0.90f) : new Color(0.18f, 0.20f, 0.23f);
 
-            if (_renderButton != null && _renderButtonLabel != null && _renderButtonBg != null)
+            if (_primaryActionButton == null || _primaryActionBg == null || _primaryActionLabel == null)
             {
-                _renderButton.interactable = true;
-                if (_isRendering)
-                {
-                    _renderButtonLabel.text = "Cancel";
-                    _renderButtonBg.color = warn;
-                    _renderButtonLabel.color = Color.white;
-                }
-                else if (_settingsDirty)
-                {
-                    _renderButtonLabel.text = "Render";
-                    _renderButtonBg.color = accent;
-                    _renderButtonLabel.color = Color.white;
-                }
-                else
-                {
-                    _renderButtonLabel.text = "Re-render";
-                    _renderButtonBg.color = neutralBg;
-                    _renderButtonLabel.color = neutralFg;
-                }
+                return;
             }
 
-            bool canSave = !_isRendering && _currentResult != null && _currentResult.Succeeded && _currentResult.EncodedBytes != null;
-            if (_saveButton != null && _saveButtonBg != null && _saveButtonLabel != null)
+            if (_isRendering)
             {
-                _saveButton.interactable = canSave;
-                _saveButtonBg.color = canSave && !_settingsDirty ? accent : neutralBg;
-                _saveButtonLabel.color = canSave && !_settingsDirty ? Color.white : neutralFg;
+                _primaryActionButton.interactable = true;
+                _primaryActionLabel.text = "Cancel";
+                _primaryActionBg.color = warn;
+                _primaryActionLabel.color = Color.white;
+                return;
             }
 
-            if (_settingsDirty && !_isRendering)
+            bool hasGif = _currentResult != null && _currentResult.Succeeded && _currentResult.EncodedBytes != null;
+            if (hasGif)
             {
-                SetStatus("Options updated — click Render to regenerate timelapse.");
+                _primaryActionButton.interactable = true;
+                _primaryActionLabel.text = "Save GIF";
+                _primaryActionBg.color = accent;
+                _primaryActionLabel.color = Color.white;
             }
+            else
+            {
+                _primaryActionButton.interactable = true;
+                _primaryActionLabel.text = "Render";
+                _primaryActionBg.color = neutralBg;
+                _primaryActionLabel.color = neutralFg;
+            }
+        }
+
+        private static float ColorDistance(Color a, Color b)
+        {
+            return Mathf.Abs(a.r - b.r) + Mathf.Abs(a.g - b.g) + Mathf.Abs(a.b - b.b);
         }
 
         private static Color TryGetThemeColor(Theme theme, ThemedMaterialType type, Color fallback)
@@ -963,7 +1197,6 @@ namespace ReplayGif
             try
             {
                 Color c = theme.GetColor(type, "_Color");
-                // Theme.GetColor returns Color.magenta when key is absent.
                 if (c != Color.magenta)
                 {
                     return c;

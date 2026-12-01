@@ -21,11 +21,19 @@ namespace ReplayGif
             Log = Logger;
             _harmony = new Harmony(PluginGuid);
             _harmony.PatchAll();
-            Log.LogInfo($"{PluginName} v{PluginVersion} loaded — command log recorder and Game Over GIF editor active.");
+            Log.LogInfo(
+                $"{PluginName} v{PluginVersion} loaded — command log recorder and Game Over GIF editor active " +
+                $"(LeaderboardsDisabled={ModDebugFlags.DisableLeaderboardSubmission}, DebugFastForward={ModDebugFlags.EnableDebugFastForward}[{ModDebugFlags.DebugFastForwardKey}]).");
+        }
+
+        private void Update()
+        {
+            DebugFastForwardController.Tick();
         }
 
         private void OnDestroy()
         {
+            DebugFastForwardController.Shutdown();
             ReplayGifEditorUI.CloseIfOpen();
             RunRecorder.Clear();
             _harmony?.UnpatchSelf();
@@ -55,7 +63,7 @@ namespace ReplayGif
             bannerObj.transform.SetParent(__instance.FadeToBlackCanvas.transform, false);
 
             TextMeshProUGUI label = bannerObj.AddComponent<TextMeshProUGUI>();
-            label.SetText("REPLAYGIF MOD LOADED - TEST 1", true);
+            label.SetText("REPLAYGIF MOD LOADED - TEST 3", true);
             label.fontSize = 32f;
             label.fontStyle = FontStyles.Bold;
             label.color = Color.magenta;

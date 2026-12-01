@@ -62,6 +62,10 @@ namespace ReplayGif
         private static readonly FieldInfo PinViewAnimatorField = AccessTools.Field(typeof(DestinationPinView), "_animator");
         private static readonly FieldInfo PlayingBackSimJournalField = AccessTools.Field(typeof(MotorwaysGame), "_playingBackSimJournal");
         private static readonly FieldInfo ContainerNewCityField = AccessTools.Field(typeof(GameContainerScreen), "_newCity");
+        private static readonly FieldInfo VehicleTrailField = AccessTools.Field(typeof(VehicleView), "_trail");
+        private static readonly FieldInfo TrainTrailsField = AccessTools.Field(typeof(TrainView), "_trails");
+        private static readonly FieldInfo TrailLineField = AccessTools.Field(typeof(VehicleTrailRenderer), "_line");
+        private static readonly FieldInfo TrailLifetimeField = AccessTools.Field(typeof(VehicleTrailRenderer), "_lifetime");
 
         // Guard flags for Harmony suppression patches during isolated replay execution.
         internal static MotorwaysGame ActiveReplayGame { get; private set; }
@@ -104,13 +108,23 @@ namespace ReplayGif
 
             MotorwaysGame replayGame = null;
             CityDefinition replayCityDef = null;
+            List<IThemeComponent> cityThemeComponents = null;
             GameObject captureCamObj = null;
             RenderTexture captureRT = null;
             Texture2D captureTex = null;
-            bool previousPostProcessing = gameCamera != null && gameCamera.PostProcessingEnabled;
+
+            // Snapshot GameCamera full transform & settings so GameOverScreen's world-space canvas
+            // never gets rotated, shifted, or skewed when returning from the GIF editor.
+            bool hasCameraSnapshot = gameCamera != null;
+            Vector3 prevCamPos = hasCameraSnapshot ? gameCamera.transform.position : Vector3.zero;
+            Quaternion prevCamRot = hasCameraSnapshot ? gameCamera.transform.rotation : Quaternion.identity;
+            float prevCamOrtho = hasCameraSnapshot ? gameCamera.OrthographicSize : 10f;
+            bool previousPostProcessing = hasCameraSnapshot && gameCamera.PostProcessingEnabled;
+
             int previousVolume = activePlayer != null ? activePlayer.VolumeSetting : 0;
             bool suspendedBaseGame = false;
             bool hidActiveCity = false;
+            bool loggedTrailDiag = false;
 
             try
             {
@@ -165,7 +179,7 @@ namespace ReplayGif
                 }
 
                 // Initialize theme components on the fresh city terrain/water/mountains.
-                var cityThemeComponents = new List<IThemeComponent>();
+                cityThemeComponents = new List<IThemeComponent>();
                 replayCityDef.GetComponentsInChildren(true, cityThemeComponents);
                 foreach (IThemeComponent tc in cityThemeComponents)
                 {
@@ -220,7 +234,9 @@ namespace ReplayGif
                     PendingReplayCityDefinition = null;
                 }
 
-                // Hide the replay game's own HUD & prevent Game Over / camera hijacking.
+                // Hide the replay game's own HUD. Note: do NOT set replayCameraView.HasControlOverriden = true,
+                // because CameraView.Reset() sets GameCamera.transform.rotation = Quaternion.identity when
+                // clearing HasControlOverriden, which would skew GameOverScreen's rotated world-space canvas!
                 GameUIScreen replayUi = replayGame.Scope.Get<GameUIScreen>();
                 if (replayUi != null)
                 {
@@ -228,11 +244,6 @@ namespace ReplayGif
                 }
 
                 ViewClient replayViewClient = replayGame.Scope.Get<ViewClient>();
-                CameraView replayCameraView = replayViewClient?.CameraView;
-                if (replayCameraView != null)
-                {
-                    replayCameraView.HasControlOverriden = true;
-                }
 
                 // Execute the initial step (InitCityCommand) so City, ClockModel, GameBehaviourModel exist.
                 ISimulation sim = replayGame.Simulation;
@@ -374,7 +385,7 @@ namespace ReplayGif
                 tickInterval.Delta = 0.05f;
                 tickInterval.UnsyncedDelta = 0.05f;
                 replayViewClient.Tick(tickInterval, 0f);
-                ConfigureReplayViews(replayViewClient, options.PipMode, resetTrails: true);
+                ConfigureReplayViews(replayViewClient, options, activeTheme, resetTrails: true);
 
                 // 7. Step & capture each timelapse frame.
                 for (int frameIndex = 0; frameIndex < totalFrames; frameIndex++)
@@ -397,10 +408,16 @@ namespace ReplayGif
                         recording.FinalFrameCount,
                         targetTime,
                         options,
+                        activeTheme,
                         tickInterval);
 
                     // Enforce pip visibility, car/train trails, and instant headlights right before rendering.
-                    ConfigureReplayViews(replayViewClient, options.PipMode, resetTrails: false);
+                    ConfigureReplayViews(replayViewClient, options, activeTheme, resetTrails: false);
+
+                    if (!loggedTrailDiag)
+                    {
+                        loggedTrailDiag = TryLogFirstVehicleTrailDiagnostics(replayViewClient);
+                    }
 
                     // Flush destination/pin animators slightly if needed so pin transitions are crisp.
                     if (options.PipMode != ReplayPipMode.None)
@@ -476,16 +493,36 @@ namespace ReplayGif
                     UnityEngine.Object.Destroy(captureCamObj);
                 }
 
-                if (gameCamera != null)
-                {
-                    gameCamera.PostProcessingEnabled = previousPostProcessing;
-                }
-
                 // Release isolated replay game and cloned CityDefinition cleanly.
                 ActiveReplayGame = null;
                 RunRecorder.IsCreatingReplayGame = false;
                 PendingReplayRecording = null;
                 PendingReplayCityDefinition = null;
+
+                // CRITICAL: Unbind city terrain/water/mountain theme components from ThemeMaterialCollection
+                // BEFORE destroying replayCityDef, matching MovieScreen.ReleaseGame(). Otherwise subsequent
+                // MotorwaysThemeDatabase.Tick() calls throw NullReferenceException in Renderer.SetPropertyBlock!
+                if (cityThemeComponents != null && themeDatabase != null)
+                {
+                    foreach (IThemeComponent tc in cityThemeComponents)
+                    {
+                        if (tc == null)
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            tc.ReleaseTheme(themeDatabase);
+                        }
+                        catch (Exception ex)
+                        {
+                            Plugin.Log?.LogWarning($"Error releasing replay city theme component: {ex.Message}");
+                        }
+                    }
+
+                    cityThemeComponents.Clear();
+                }
 
                 if (replayGame != null)
                 {
@@ -504,6 +541,19 @@ namespace ReplayGif
                 if (replayCityDef != null)
                 {
                     UnityEngine.Object.Destroy(replayCityDef.gameObject);
+                }
+
+                // Belt-and-suspenders: prune any destroyed renderers left in ThemeMaterialCollection / PerGroupMaterialBindings.
+                ReplayThemeController.PruneDestroyedRenderers(themeDatabase);
+
+                // Restore GameCamera exact transform & ortho size AFTER Release(replayGame) so
+                // GameOverScreen's rotated world-space canvas stays perfectly aligned.
+                if (hasCameraSnapshot && gameCamera != null)
+                {
+                    gameCamera.transform.position = prevCamPos;
+                    gameCamera.transform.rotation = prevCamRot;
+                    gameCamera.OrthographicSize = prevCamOrtho;
+                    gameCamera.PostProcessingEnabled = previousPostProcessing;
                 }
 
                 // Restore active game's city & view visibility (still suspended while GameOver / Editor stays open).
@@ -541,6 +591,7 @@ namespace ReplayGif
             int finalFrameCount,
             double targetTime,
             ReplayRenderOptions options,
+            Theme activeTheme,
             TimeInterval tickInterval)
         {
             double currentTime = (double)clockModel.Time;
@@ -552,11 +603,12 @@ namespace ReplayGif
                 return;
             }
 
-            double trailWindow = Math.Max(0.15, options.TrailWarmUpSeconds);
+            double trailWindow = Math.Max(0.5, options.TrailWarmUpSeconds);
             double fastForwardUntil = targetTime - trailWindow;
             bool didFastForward = false;
 
-            // Phase 1: Pure fixed-point simulation fast-forward (no view rendering overhead).
+            // Phase 1: Pure fixed-point simulation fast-forward (only when frame jump exceeds trailWindow).
+            // At 25x (2.08s/frame <= 2.4s trailWindow), this loop doesn't run so trails flow continuously!
             int safetyGuard = 0;
             while ((double)clockModel.Time < fastForwardUntil && simClock.FrameCount < finalFrameCount && safetyGuard < 200000)
             {
@@ -572,14 +624,14 @@ namespace ReplayGif
             {
                 // Snap views to the pre-trail road positions and clear trails so cars never draw
                 // straight teleport streaks across buildings over the skipped time gap.
-                ConfigureReplayViews(viewClient, options.PipMode, resetTrails: true);
+                ConfigureReplayViews(viewClient, options, activeTheme, resetTrails: true);
                 tickInterval.Delta = 0.01f;
                 tickInterval.UnsyncedDelta = 0.01f;
                 viewClient.Tick(tickInterval, 0f);
-                ConfigureReplayViews(viewClient, options.PipMode, resetTrails: false);
+                ConfigureReplayViews(viewClient, options, activeTheme, resetTrails: false);
             }
 
-            // Phase 2: Short road-following sub-steps so VehicleTrailRenderer builds curved trails.
+            // Phase 2: Road-following sub-steps so VehicleTrailRenderer builds curved trails along roads.
             float subStepDt = Mathf.Clamp(options.TrailSubStepSeconds, 0.05f, 0.2f);
             safetyGuard = 0;
             while ((double)clockModel.Time < targetTime && simClock.FrameCount < finalFrameCount && safetyGuard < 5000)
@@ -591,8 +643,8 @@ namespace ReplayGif
 
                 if (elapsed > 0.0001)
                 {
-                    // Ensure newly spawned vehicles also have trails enabled before ticking views.
-                    EnsureTrailsAndHeadlights(viewClient);
+                    // Ensure newly spawned vehicles also have trails & configured lifetime before ticking views.
+                    EnsureTrailsAndHeadlights(viewClient, options, activeTheme);
 
                     float dt = (float)Math.Max(subStepDt, elapsed);
                     tickInterval.Delta = dt;
@@ -614,69 +666,127 @@ namespace ReplayGif
             }
         }
 
-        private static void EnsureTrailsAndHeadlights(ViewClient viewClient)
+        private static void ConfigureVehicleTrail(VehicleView vehicle, ReplayRenderOptions options, Theme activeTheme, bool resetTrails)
+        {
+            vehicle.SkipHeadlightResponseTime = true;
+
+            VehicleTrailRenderer trail = VehicleTrailField?.GetValue(vehicle) as VehicleTrailRenderer;
+            if (trail != null)
+            {
+                trail.SetLifetime(Mathf.Max(0.5f, options.TrailLifetimeSeconds));
+                if (activeTheme != null && vehicle.groupIndex >= 0)
+                {
+                    trail.Color = activeTheme.GetBuildingColor(vehicle.groupIndex, ThemeComponentGroupTarget.CarBase);
+                }
+            }
+
+            if (resetTrails)
+            {
+                vehicle.IsTrailActive = false;
+            }
+            else if (!vehicle.IsTrailActive)
+            {
+                vehicle.IsTrailActive = true;
+            }
+        }
+
+        private static void ConfigureTrainTrails(TrainView train, ReplayRenderOptions options, Theme activeTheme, bool resetTrails)
+        {
+            if (TrainTrailsField?.GetValue(train) is VehicleTrailRenderer[] trails)
+            {
+                Color trainColor = activeTheme != null
+                    ? activeTheme.GetColor(ThemedMaterialType.Train, "_Color")
+                    : Color.white;
+                for (int i = 0; i < trails.Length; i++)
+                {
+                    if (trails[i] != null)
+                    {
+                        trails[i].SetLifetime(Mathf.Max(0.5f, options.TrailLifetimeSeconds));
+                        if (activeTheme != null && trainColor != Color.magenta)
+                        {
+                            trails[i].Color = trainColor;
+                        }
+                    }
+                }
+            }
+
+            if (resetTrails)
+            {
+                train.IsTrailActive = false;
+            }
+            else if (!train.IsTrailActive)
+            {
+                train.IsTrailActive = true;
+            }
+        }
+
+        private static void EnsureTrailsAndHeadlights(ViewClient viewClient, ReplayRenderOptions options, Theme activeTheme)
         {
             foreach (VehicleView vehicle in viewClient.GetViews<VehicleView>())
             {
-                if (vehicle == null)
+                if (vehicle != null)
                 {
-                    continue;
-                }
-
-                vehicle.SkipHeadlightResponseTime = true;
-                if (!vehicle.IsTrailActive)
-                {
-                    vehicle.IsTrailActive = true;
+                    ConfigureVehicleTrail(vehicle, options, activeTheme, resetTrails: false);
                 }
             }
 
             foreach (TrainView train in viewClient.GetViews<TrainView>())
             {
-                if (train != null && !train.IsTrailActive)
+                if (train != null)
                 {
-                    train.IsTrailActive = true;
+                    ConfigureTrainTrails(train, options, activeTheme, resetTrails: false);
                 }
             }
         }
 
-        private static void ConfigureReplayViews(ViewClient viewClient, ReplayPipMode pipMode, bool resetTrails)
+        private static bool TryLogFirstVehicleTrailDiagnostics(ViewClient viewClient)
         {
             foreach (VehicleView vehicle in viewClient.GetViews<VehicleView>())
             {
-                if (vehicle == null)
+                if (vehicle == null || !vehicle.IsTrailActive)
                 {
                     continue;
                 }
 
-                vehicle.SkipHeadlightResponseTime = true;
-                if (resetTrails)
+                VehicleTrailRenderer trail = VehicleTrailField?.GetValue(vehicle) as VehicleTrailRenderer;
+                LineRenderer line = trail != null ? TrailLineField?.GetValue(trail) as LineRenderer : null;
+                if (line != null && line.positionCount >= 3)
                 {
-                    vehicle.IsTrailActive = false;
+                    float lifetime = TrailLifetimeField != null ? (float)TrailLifetimeField.GetValue(trail) : -1f;
+                    string shaderName = line.sharedMaterial != null && line.sharedMaterial.shader != null
+                        ? line.sharedMaterial.shader.name
+                        : "null";
+                    Plugin.Log?.LogInfo(
+                        $"Trail diag: points={line.positionCount}, lifetime={lifetime:F2}s, startColor={line.startColor}, " +
+                        $"layer={line.gameObject.layer}, sortingLayerId={line.sortingLayerID}, sortingOrder={line.sortingOrder}, " +
+                        $"shader={shaderName}, enabled={line.enabled}");
+                    return true;
                 }
-                else if (!vehicle.IsTrailActive)
+            }
+
+            return false;
+        }
+
+        private static void ConfigureReplayViews(ViewClient viewClient, ReplayRenderOptions options, Theme activeTheme, bool resetTrails)
+        {
+            foreach (VehicleView vehicle in viewClient.GetViews<VehicleView>())
+            {
+                if (vehicle != null)
                 {
-                    vehicle.IsTrailActive = true;
+                    ConfigureVehicleTrail(vehicle, options, activeTheme, resetTrails);
                 }
             }
 
             foreach (TrainView train in viewClient.GetViews<TrainView>())
             {
-                if (train == null)
+                if (train != null)
                 {
-                    continue;
-                }
-
-                if (resetTrails)
-                {
-                    train.IsTrailActive = false;
-                }
-                else if (!train.IsTrailActive)
-                {
-                    train.IsTrailActive = true;
+                    ConfigureTrainTrails(train, options, activeTheme, resetTrails);
                 }
             }
 
             // Configure DestinationView pips according to the user's selected ReplayPipMode.
+            ReplayPipMode pipMode = options.PipMode;
             foreach (DestinationView dest in viewClient.GetViews<DestinationView>())
             {
                 if (dest == null)

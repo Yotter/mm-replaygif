@@ -13,15 +13,16 @@ using UnityEngine.UI;
 namespace ReplayGif
 {
     /// <summary>
-    /// Adds a Replay GIF button alongside the Game Over screen's Photo Mode button, preserving
-    /// its FloatingElement slide-in animation and swapping in the movie/GIF icon sprite directly
-    /// from PauseScreen._movieButton at runtime (zero copied DPC assets).
+    /// Adds a Replay GIF button directly above the Game Over screen's Photo Mode button, preserving
+    /// its FloatingElement slide-in animation and reusing the exact movie/GIF button sprites and
+    /// hover states directly from PauseScreen._movieButton at runtime (zero copied DPC assets).
     /// </summary>
     internal static class GameOverReplayButtonManager
     {
         private const string ReplayAnchorName = "ReplayGifButtonAnchor";
         private const string ReplayInactiveAnchorName = "ReplayGifButtonInactiveAnchor";
         private const string ReplayButtonRootName = "ReplayGifButton";
+        private const float VerticalButtonGap = 20f;
 
         private static readonly FieldInfo AppScopeField = AccessTools.Field(typeof(GameOverScreen), "_appScope")
             ?? AccessTools.Field(typeof(Screens.BaseScalingScreen), "_appScope");
@@ -29,9 +30,11 @@ namespace ReplayGif
         private static readonly FieldInfo SoftwareCapField = AccessTools.Field(typeof(GameOverScreen), "_softwareCapabilities");
         private static readonly FieldInfo PauseMovieButtonField = AccessTools.Field(typeof(PauseScreen), "_movieButton");
         private static readonly FieldInfo TouchButtonOnClickField = AccessTools.Field(typeof(TouchButton), "_onClick");
+        private static readonly FieldInfo TouchButtonOnSelectedField = AccessTools.Field(typeof(TouchButton), "_onSelected");
+        private static readonly FieldInfo TouchButtonOnDeselectedField = AccessTools.Field(typeof(TouchButton), "_onDeselected");
 
         private static readonly Dictionary<int, ReplayButtonHandle> Handles = new Dictionary<int, ReplayButtonHandle>();
-        private static Sprite _cachedMovieIconSprite;
+        private static TouchButton _cachedPauseMovieButton;
 
         private sealed class ReplayButtonHandle
         {
@@ -61,6 +64,7 @@ namespace ReplayGif
             FloatingElement photoFloating = screen.photoModeButton.GetComponentInParent<FloatingElement>();
             bool buttonInsideAnchor = screen.photoModeButton.transform.IsChildOf(screen.photoModeButtonAnchor.transform);
             RectTransform photoButtonRect = screen.photoModeButton.GetComponent<RectTransform>();
+            RectTransform floatingRect = photoFloating != null ? photoFloating.GetComponent<RectTransform>() : null;
 
             GameObject visibilityTarget;
             GameObject clonedButtonRoot;
@@ -69,28 +73,24 @@ namespace ReplayGif
 
             if (buttonInsideAnchor)
             {
-                // Simple hierarchy: photoModeButton lives inside photoModeButtonAnchor.
                 Transform anchorParent = screen.photoModeButtonAnchor.transform.parent;
                 DestroyExistingChild(anchorParent, ReplayAnchorName);
 
                 visibilityTarget = UnityEngine.Object.Instantiate(screen.photoModeButtonAnchor, anchorParent, false);
                 visibilityTarget.name = ReplayAnchorName;
-                PositionBeside(screen.photoModeButtonAnchor, visibilityTarget, photoButtonRect, out _);
+                PositionAbove(screen.photoModeButtonAnchor, visibilityTarget, photoButtonRect, floatingRect, out _);
 
                 clonedButtonRoot = visibilityTarget;
                 cloneButton = visibilityTarget.GetComponentInChildren<TouchButton>(true);
             }
             else if (photoFloating != null)
             {
-                // Mini Motorways FloatingElement hierarchy:
-                // photoModeButtonAnchor is the active anchor (empty RectTransform),
-                // and photoFloating (holding photoModeButton) smoothly glides to it.
                 Transform anchorParent = screen.photoModeButtonAnchor.transform.parent;
                 DestroyExistingChild(anchorParent, ReplayAnchorName);
 
                 GameObject clonedAnchor = UnityEngine.Object.Instantiate(screen.photoModeButtonAnchor, anchorParent, false);
                 clonedAnchor.name = ReplayAnchorName;
-                PositionBeside(screen.photoModeButtonAnchor, clonedAnchor, photoButtonRect, out Vector2 anchorOffsetDelta);
+                PositionAbove(screen.photoModeButtonAnchor, clonedAnchor, photoButtonRect, floatingRect, out Vector2 anchorOffsetDelta);
 
                 GameObject clonedInactiveAnchor = null;
                 if (photoFloating.UseInactiveAchorForPosition())
@@ -101,8 +101,19 @@ namespace ReplayGif
                     clonedInactiveAnchor = UnityEngine.Object.Instantiate(srcInactive, inactiveParent, false);
                     clonedInactiveAnchor.name = ReplayInactiveAnchorName;
 
-                    if (inactiveParent == null || inactiveParent.GetComponent<LayoutGroup>() == null)
+                    LayoutGroup inactiveLayout = inactiveParent != null ? inactiveParent.GetComponent<LayoutGroup>() : null;
+                    if (inactiveLayout is VerticalLayoutGroup)
                     {
+                        clonedInactiveAnchor.transform.SetSiblingIndex(srcInactive.transform.GetSiblingIndex());
+                    }
+                    else
+                    {
+                        if (inactiveLayout != null)
+                        {
+                            LayoutElement le = clonedInactiveAnchor.GetComponent<LayoutElement>() ?? clonedInactiveAnchor.AddComponent<LayoutElement>();
+                            le.ignoreLayout = true;
+                        }
+
                         RectTransform srcRect = srcInactive.GetComponent<RectTransform>();
                         RectTransform dstRect = clonedInactiveAnchor.GetComponent<RectTransform>();
                         if (srcRect != null && dstRect != null)
@@ -133,13 +144,12 @@ namespace ReplayGif
             }
             else
             {
-                // Fallback: clone photoModeButton's own GameObject directly beside it.
                 Transform btnParent = screen.photoModeButton.transform.parent;
                 DestroyExistingChild(btnParent, ReplayButtonRootName);
 
                 clonedButtonRoot = UnityEngine.Object.Instantiate(screen.photoModeButton.gameObject, btnParent, false);
                 clonedButtonRoot.name = ReplayButtonRootName;
-                PositionBeside(screen.photoModeButton.gameObject, clonedButtonRoot, photoButtonRect, out _);
+                PositionAbove(screen.photoModeButton.gameObject, clonedButtonRoot, photoButtonRect, floatingRect, out _);
 
                 cloneButton = clonedButtonRoot.GetComponent<TouchButton>() ?? clonedButtonRoot.GetComponentInChildren<TouchButton>(true);
                 visibilityTarget = clonedButtonRoot;
@@ -153,22 +163,26 @@ namespace ReplayGif
                 return;
             }
 
-            // Replace UnityEvent cleanly so persistent Inspector listeners (OnCameraMode) are removed.
+            // Replace UnityEvents cleanly so persistent Inspector listeners (OnCameraMode, etc.) are removed.
             if (TouchButtonOnClickField != null)
             {
                 TouchButtonOnClickField.SetValue(cloneButton, new TouchButton.ButtonClickedEvent());
             }
 
-            // Swap icon sprite from PauseScreen._movieButton at runtime (zero copied asset files).
-            Sprite movieSprite = ResolveMovieIconSprite(screen);
-            if (movieSprite != null)
+            if (TouchButtonOnSelectedField != null)
             {
-                ApplyIconSprite(cloneButton, movieSprite);
+                TouchButtonOnSelectedField.SetValue(cloneButton, new TouchButton.ButtonClickedEvent());
             }
-            else
+
+            if (TouchButtonOnDeselectedField != null)
             {
-                Plugin.Log?.LogWarning("Could not resolve PauseScreen._movieButton icon sprite; keeping cloned button icon.");
+                TouchButtonOnDeselectedField.SetValue(cloneButton, new TouchButton.ButtonClickedEvent());
             }
+
+            // Copy the movie/GIF icon sprite, hover/pressed SpriteState, and Animator controller
+            // directly from PauseScreen._movieButton at runtime (zero copied asset files).
+            TouchButton sourceMovieButton = ResolvePauseMovieButton(screen);
+            string appliedSpriteName = ApplyMovieButtonVisuals(cloneButton, sourceMovieButton);
 
             GameOverScreen capturedScreen = screen;
             cloneButton.AddOnClickedEvent(() => OnReplayGifButtonClicked(capturedScreen));
@@ -195,12 +209,12 @@ namespace ReplayGif
                 Plugin.Log?.LogWarning($"Registering cloned button/theme components threw: {ex.Message}");
             }
 
-            // Keep keyboard/controller navigation coherent alongside photoModeButton.
+            // Keep keyboard/controller navigation coherent vertically (Replay button sits directly ABOVE Photo button).
             Navigation photoNav = screen.photoModeButton.navigation;
             Navigation cloneNav = cloneButton.navigation;
-            cloneNav.selectOnRight = screen.photoModeButton;
+            cloneNav.selectOnDown = screen.photoModeButton;
             cloneButton.navigation = cloneNav;
-            photoNav.selectOnLeft = cloneButton;
+            photoNav.selectOnUp = cloneButton;
             screen.photoModeButton.navigation = photoNav;
 
             visibilityTarget.SetActive(false);
@@ -218,7 +232,7 @@ namespace ReplayGif
             };
 
             Plugin.Log?.LogInfo(
-                $"Created GameOver ReplayGif button (floating={clonedFloating != null}, movieSprite={(movieSprite != null ? movieSprite.name : "fallback")}).");
+                $"Created GameOver ReplayGif button above Photo button (floating={clonedFloating != null}, transition={cloneButton.transition}, sprite={appliedSpriteName}).");
         }
 
         private static void DestroyExistingChild(Transform parent, string name)
@@ -235,29 +249,56 @@ namespace ReplayGif
             }
         }
 
-        private static void PositionBeside(GameObject referenceObj, GameObject cloneObj, RectTransform sizeReference, out Vector2 appliedDelta)
+        private static void PositionAbove(
+            GameObject referenceObj,
+            GameObject cloneObj,
+            RectTransform photoButtonRect,
+            RectTransform floatingRect,
+            out Vector2 appliedDelta)
         {
             appliedDelta = Vector2.zero;
             Transform parent = referenceObj.transform.parent;
             LayoutGroup parentLayout = parent != null ? parent.GetComponent<LayoutGroup>() : null;
-            if (parentLayout != null)
+
+            if (parentLayout is VerticalLayoutGroup)
             {
+                // VerticalLayoutGroup flows top-to-bottom, so placing before referenceObj puts it directly above.
                 int refSiblingIdx = referenceObj.transform.GetSiblingIndex();
                 cloneObj.transform.SetSiblingIndex(refSiblingIdx);
                 return;
+            }
+
+            if (parentLayout != null)
+            {
+                // Parent is a HorizontalLayoutGroup or GridLayoutGroup — opt out of layout so we stay directly above.
+                LayoutElement le = cloneObj.GetComponent<LayoutElement>() ?? cloneObj.AddComponent<LayoutElement>();
+                le.ignoreLayout = true;
             }
 
             RectTransform refRect = referenceObj.GetComponent<RectTransform>();
             RectTransform cloneRect = cloneObj.GetComponent<RectTransform>();
             if (refRect != null && cloneRect != null)
             {
-                float btnWidth = refRect.rect.width > 1f
-                    ? refRect.rect.width
-                    : (sizeReference != null && sizeReference.rect.width > 1f ? sizeReference.rect.width : 90f);
-                float spacing = btnWidth + 24f;
-                // If anchored toward the right side of the screen, place to the left; otherwise to the right.
-                float direction = refRect.anchorMax.x > 0.5f || refRect.anchoredPosition.x > 0f ? -1f : 1f;
-                appliedDelta = new Vector2(spacing * direction, 0f);
+                float height = 0f;
+                if (photoButtonRect != null && photoButtonRect.rect.height > 1f)
+                {
+                    height = photoButtonRect.rect.height;
+                }
+                else if (floatingRect != null && floatingRect.rect.height > 1f)
+                {
+                    height = floatingRect.rect.height;
+                }
+                else if (refRect.rect.height > 1f)
+                {
+                    height = refRect.rect.height;
+                }
+                else
+                {
+                    height = 84f;
+                }
+
+                float spacing = height + VerticalButtonGap;
+                appliedDelta = new Vector2(0f, spacing);
                 cloneRect.anchoredPosition = refRect.anchoredPosition + appliedDelta;
             }
         }
@@ -337,16 +378,15 @@ namespace ReplayGif
             ReplayGifEditorUI.Open(screen, appScope, RunRecorder.CurrentRecording);
         }
 
-        private static Sprite ResolveMovieIconSprite(GameOverScreen screen)
+        private static TouchButton ResolvePauseMovieButton(GameOverScreen screen)
         {
-            if (_cachedMovieIconSprite != null)
+            if (_cachedPauseMovieButton != null)
             {
-                return _cachedMovieIconSprite;
+                return _cachedPauseMovieButton;
             }
 
             try
             {
-                // First try reading directly from the "core" PauseScreen prefab asset (zero scene instantiation).
                 PauseScreen pauseScreen = null;
                 GameObject pausePrefab = AssetBundleUtility.LoadPrefab("core", "PauseScreen");
                 if (pausePrefab != null)
@@ -379,19 +419,162 @@ namespace ReplayGif
 
                 if (pauseScreen != null && PauseMovieButtonField != null)
                 {
-                    TouchButton movieBtn = PauseMovieButtonField.GetValue(pauseScreen) as TouchButton;
-                    if (movieBtn != null)
-                    {
-                        _cachedMovieIconSprite = FindIconSpriteInButton(movieBtn);
-                    }
+                    _cachedPauseMovieButton = PauseMovieButtonField.GetValue(pauseScreen) as TouchButton;
                 }
             }
             catch (Exception ex)
             {
-                Plugin.Log?.LogWarning($"Exception resolving PauseScreen._movieButton sprite: {ex.Message}");
+                Plugin.Log?.LogWarning($"Exception resolving PauseScreen._movieButton: {ex.Message}");
             }
 
-            return _cachedMovieIconSprite;
+            return _cachedPauseMovieButton;
+        }
+
+        private static string ApplyMovieButtonVisuals(TouchButton cloneButton, TouchButton sourceMovieButton)
+        {
+            if (cloneButton == null || sourceMovieButton == null)
+            {
+                Plugin.Log?.LogWarning("Could not resolve PauseScreen._movieButton; keeping cloned button icon.");
+                return "fallback";
+            }
+
+            Sprite movieIconSprite = FindIconSpriteInButton(sourceMovieButton);
+            Sprite movieHoverSprite = sourceMovieButton.spriteState.highlightedSprite ?? movieIconSprite;
+            Sprite moviePressedSprite = sourceMovieButton.spriteState.pressedSprite ?? movieHoverSprite;
+            Sprite movieSelectedSprite = sourceMovieButton.spriteState.selectedSprite ?? movieHoverSprite;
+            Sprite movieDisabledSprite = sourceMovieButton.spriteState.disabledSprite ?? movieIconSprite;
+
+            // Identify camera icon sprites currently present on the cloned photoModeButton so we replace
+            // EVERY occurrence (normal icon, hover overlay, pressed/selected SpriteState, Animator).
+            Sprite origPhotoIconSprite = FindIconSpriteInButton(cloneButton);
+            var origCameraSprites = new HashSet<Sprite>();
+            if (origPhotoIconSprite != null) origCameraSprites.Add(origPhotoIconSprite);
+            if (cloneButton.spriteState.highlightedSprite != null) origCameraSprites.Add(cloneButton.spriteState.highlightedSprite);
+            if (cloneButton.spriteState.pressedSprite != null) origCameraSprites.Add(cloneButton.spriteState.pressedSprite);
+            if (cloneButton.spriteState.selectedSprite != null) origCameraSprites.Add(cloneButton.spriteState.selectedSprite);
+            if (cloneButton.spriteState.disabledSprite != null) origCameraSprites.Add(cloneButton.spriteState.disabledSprite);
+
+            // 1. Replace every child Image that holds a camera icon (or icon-named image).
+            bool replacedAnyImage = false;
+            Image[] cloneImages = cloneButton.GetComponentsInChildren<Image>(true);
+            Image bgImage = cloneButton.image;
+            for (int i = 0; i < cloneImages.Length; i++)
+            {
+                Image img = cloneImages[i];
+                if (img == null)
+                {
+                    continue;
+                }
+
+                string objName = img.gameObject.name.ToLowerInvariant();
+                string spriteName = img.sprite != null ? img.sprite.name.ToLowerInvariant() : string.Empty;
+                bool isCameraSprite = img.sprite != null &&
+                                      (origCameraSprites.Contains(img.sprite) ||
+                                       spriteName.Contains("photo") ||
+                                       spriteName.Contains("camera"));
+                bool isIconObj = img != bgImage &&
+                                 (objName.Contains("icon") || objName.Contains("glyph") ||
+                                  objName.Contains("photo") || objName.Contains("camera") ||
+                                  objName.Contains("symbol") || objName.Contains("hover"));
+
+                if (isCameraSprite || isIconObj)
+                {
+                    img.sprite = objName.Contains("hover") || objName.Contains("highlight")
+                        ? movieHoverSprite
+                        : movieIconSprite;
+                    replacedAnyImage = true;
+                }
+            }
+
+            // Fallback if no explicit icon image matched by name or sprite.
+            if (!replacedAnyImage && movieIconSprite != null)
+            {
+                for (int i = 0; i < cloneImages.Length; i++)
+                {
+                    if (cloneImages[i] != null && cloneImages[i] != bgImage)
+                    {
+                        cloneImages[i].sprite = movieIconSprite;
+                        replacedAnyImage = true;
+                        break;
+                    }
+                }
+
+                if (!replacedAnyImage && bgImage != null)
+                {
+                    bgImage.sprite = movieIconSprite;
+                }
+            }
+
+            // 2. Replace Selectable.spriteState so hovering/pressing NEVER reverts to the camera sprite!
+            SpriteState newState = cloneButton.spriteState;
+            if (sourceMovieButton.transition == Selectable.Transition.SpriteSwap ||
+                cloneButton.transition == Selectable.Transition.SpriteSwap)
+            {
+                newState.highlightedSprite = movieHoverSprite;
+                newState.pressedSprite = moviePressedSprite;
+                newState.selectedSprite = movieSelectedSprite;
+                newState.disabledSprite = movieDisabledSprite;
+                cloneButton.spriteState = newState;
+            }
+            else
+            {
+                // Even if ColorTint/Animation, scrub any lingering camera sprites out of spriteState.
+                if (newState.highlightedSprite != null) newState.highlightedSprite = movieHoverSprite;
+                if (newState.pressedSprite != null) newState.pressedSprite = moviePressedSprite;
+                if (newState.selectedSprite != null) newState.selectedSprite = movieSelectedSprite;
+                if (newState.disabledSprite != null) newState.disabledSprite = movieDisabledSprite;
+                cloneButton.spriteState = newState;
+            }
+
+            // 3. Handle Animator if the button uses Animation transition (e.g. hover clip swapping camera sprite).
+            // Note: Animator.runtimeAnimatorController setter is stripped in Mini Motorways, so if the cloned
+            // button has an Animator controller different from PauseScreen._movieButton (e.g. a camera hover
+            // clip), disable it and fall back cleanly to SpriteSwap/ColorTint with the GIF button's visuals.
+            Animator cloneAnimator = cloneButton.GetComponent<Animator>();
+            Animator sourceAnimator = sourceMovieButton.GetComponent<Animator>();
+            if (cloneAnimator != null)
+            {
+                bool sameController = sourceAnimator != null &&
+                                      cloneAnimator.runtimeAnimatorController != null &&
+                                      ReferenceEquals(cloneAnimator.runtimeAnimatorController, sourceAnimator.runtimeAnimatorController);
+                if (!sameController)
+                {
+                    cloneAnimator.enabled = false;
+                    if (cloneButton.transition == Selectable.Transition.Animation)
+                    {
+                        cloneButton.transition = movieHoverSprite != null && movieHoverSprite != movieIconSprite
+                            ? Selectable.Transition.SpriteSwap
+                            : Selectable.Transition.ColorTint;
+                        cloneButton.colors = sourceMovieButton.colors;
+                    }
+                }
+            }
+
+            // Also check child Animators (some DPC icon buttons animate an inner Icon object on hover).
+            Animator[] childAnims = cloneButton.GetComponentsInChildren<Animator>(true);
+            for (int i = 0; i < childAnims.Length; i++)
+            {
+                Animator anim = childAnims[i];
+                if (anim == null || anim == cloneAnimator)
+                {
+                    continue;
+                }
+
+                string ctrlName = anim.runtimeAnimatorController != null
+                    ? anim.runtimeAnimatorController.name.ToLowerInvariant()
+                    : string.Empty;
+                if (ctrlName.Contains("photo") || ctrlName.Contains("camera"))
+                {
+                    anim.enabled = false;
+                }
+            }
+
+            Plugin.Log?.LogInfo(
+                $"ReplayGif button visuals: srcTransition={sourceMovieButton.transition}, dstTransition={cloneButton.transition}, " +
+                $"icon={(movieIconSprite != null ? movieIconSprite.name : "null")}, hover={(movieHoverSprite != null ? movieHoverSprite.name : "null")}, " +
+                $"cloneAnim={(cloneAnimator != null && cloneAnimator.runtimeAnimatorController != null ? cloneAnimator.runtimeAnimatorController.name : "none")}(enabled={cloneAnimator != null && cloneAnimator.enabled}).");
+
+            return movieIconSprite != null ? movieIconSprite.name : "none";
         }
 
         private static Sprite FindIconSpriteInButton(TouchButton button)
@@ -419,7 +602,8 @@ namespace ReplayGif
                 }
 
                 string n = img.gameObject.name.ToLowerInvariant();
-                if (n.Contains("icon") || n.Contains("glyph") || n.Contains("movie") || n.Contains("gif") || n.Contains("symbol"))
+                if (n.Contains("icon") || n.Contains("glyph") || n.Contains("movie") ||
+                    n.Contains("gif") || n.Contains("photo") || n.Contains("camera") || n.Contains("symbol"))
                 {
                     return img.sprite;
                 }
@@ -431,48 +615,6 @@ namespace ReplayGif
             }
 
             return fallback != null ? fallback.sprite : (bgImage != null ? bgImage.sprite : null);
-        }
-
-        private static void ApplyIconSprite(TouchButton targetButton, Sprite iconSprite)
-        {
-            if (targetButton == null || iconSprite == null)
-            {
-                return;
-            }
-
-            Image[] images = targetButton.GetComponentsInChildren<Image>(true);
-            Image bgImage = targetButton.image;
-            Image fallback = null;
-
-            for (int i = 0; i < images.Length; i++)
-            {
-                Image img = images[i];
-                if (img == null || img == bgImage)
-                {
-                    continue;
-                }
-
-                string n = img.gameObject.name.ToLowerInvariant();
-                if (n.Contains("icon") || n.Contains("glyph") || n.Contains("photo") || n.Contains("camera") || n.Contains("symbol"))
-                {
-                    img.sprite = iconSprite;
-                    return;
-                }
-
-                if (fallback == null)
-                {
-                    fallback = img;
-                }
-            }
-
-            if (fallback != null)
-            {
-                fallback.sprite = iconSprite;
-            }
-            else if (bgImage != null)
-            {
-                bgImage.sprite = iconSprite;
-            }
         }
     }
 

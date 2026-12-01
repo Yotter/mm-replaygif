@@ -23,6 +23,12 @@ namespace ReplayGif
         private static readonly FieldInfo ThemePreferenceField =
             AccessTools.Field(typeof(MotorwaysThemeDatabase), "_themePreference");
 
+        private static readonly FieldInfo BoundRenderersField =
+            AccessTools.Field(typeof(ThemeMaterialCollection), "_boundRenderers");
+
+        private static readonly FieldInfo PerGroupRenderersField =
+            AccessTools.Field(typeof(PerGroupMaterialBindings), "_renderersWithColors");
+
         /// <summary>
         /// When non-null, ActivePlayer.IsNightModeEnabled returns this value so vehicle headlights
         /// immediately reflect the editor's Light/Dark/Standard selection without touching player settings.
@@ -86,6 +92,7 @@ namespace ReplayGif
             }
 
             DestroyClonedTheme();
+            PruneDestroyedRenderers(_themeDatabase);
 
             if (_wasColorblindEnabled && ApplyThemeMethod != null)
             {
@@ -111,9 +118,78 @@ namespace ReplayGif
             {
                 // SavePreference = false, PlayAudio = false so player profile and audio are untouched.
                 _themeDatabase.SetThemePreference(basePref, saveThemePreference: false, playAudio: false, forceBlend: false);
-                _themeDatabase.UpdateThemeFromCurrentDefinition(false);
+                _themeDatabase.UpdateThemeFromCurrentDefinition(true);
                 _themeDatabase.SnapCurrentTransition();
                 _themeDatabase.Tick(1f);
+            }
+        }
+
+        /// <summary>
+        /// Safely strips any destroyed Unity Renderer entries from ThemeMaterialCollection and
+        /// PerGroupMaterialBindings so ThemeDatabase.Tick never hits a NullReferenceException
+        /// in Renderer.SetPropertyBlock after releasing an isolated replay city.
+        /// </summary>
+        public static void PruneDestroyedRenderers(MotorwaysThemeDatabase themeDatabase)
+        {
+            if (themeDatabase == null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (themeDatabase.materialCollection != null && BoundRenderersField != null)
+                {
+                    if (BoundRenderersField.GetValue(themeDatabase.materialCollection) is Dictionary<ThemedMaterialType, List<Renderer>> boundDict)
+                    {
+                        foreach (List<Renderer> list in boundDict.Values)
+                        {
+                            if (list == null)
+                            {
+                                continue;
+                            }
+
+                            for (int i = list.Count - 1; i >= 0; i--)
+                            {
+                                if (list[i] == null)
+                                {
+                                    list.RemoveAt(i);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (themeDatabase.perGroupMaterials != null && PerGroupRenderersField != null)
+                {
+                    object dictObj = PerGroupRenderersField.GetValue(themeDatabase.perGroupMaterials);
+                    if (dictObj is System.Collections.IDictionary dict)
+                    {
+                        foreach (object val in dict.Values)
+                        {
+                            if (val == null)
+                            {
+                                continue;
+                            }
+
+                            FieldInfo boundListField = AccessTools.Field(val.GetType(), "boundRenderers");
+                            if (boundListField?.GetValue(val) is List<Renderer> list)
+                            {
+                                for (int i = list.Count - 1; i >= 0; i--)
+                                {
+                                    if (list[i] == null)
+                                    {
+                                        list.RemoveAt(i);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"PruneDestroyedRenderers encountered an exception: {ex.Message}");
             }
         }
 
@@ -186,6 +262,7 @@ namespace ReplayGif
             {
                 try
                 {
+                    PruneDestroyedRenderers(_themeDatabase);
                     _themeDatabase.SetThemePreference(_originalPreference, saveThemePreference: false, playAudio: false, forceBlend: false);
                     _themeDatabase.UpdateThemeFromCurrentDefinition(true);
                     _themeDatabase.SnapCurrentTransition();

@@ -129,8 +129,12 @@ namespace ReplayGif
         public int MaxCaptureDimension = 960;
 
         // Road-following view sub-step window (in in-game seconds) right before each captured frame
-        // so VehicleTrailRenderer renders curved motion-blur trails along roads.
-        public float TrailWarmUpSeconds = 0.55f;
+        // so VehicleTrailRenderer renders long, curved motion-blur trails along roads.
+        public float TrailWarmUpSeconds = 2.4f;
+
+        // Lifetime (in in-game seconds) configured on VehicleTrailRenderer so trails span ~2-3 tiles
+        // cleanly even when zoomed out to the entire city.
+        public float TrailLifetimeSeconds = 2.2f;
 
         // Maximum simulation time per trail sub-step (matches 10 Hz simulation timestep).
         public float TrailSubStepSeconds = 0.1f;
@@ -147,6 +151,7 @@ namespace ReplayGif
                 FrameRate = FrameRate,
                 MaxCaptureDimension = MaxCaptureDimension,
                 TrailWarmUpSeconds = TrailWarmUpSeconds,
+                TrailLifetimeSeconds = TrailLifetimeSeconds,
                 TrailSubStepSeconds = TrailSubStepSeconds
             };
         }
