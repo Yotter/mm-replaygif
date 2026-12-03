@@ -43,6 +43,8 @@ ReplayGif includes a full automated testing and iteration CLI (`replaygif.ps1` â
 
 Run from the repository root with PowerShell (`.\replaygif.ps1`). Commands automatically build and deploy `ReplayGif.dll` before launching (pass `--no-build` to skip). Make sure Mini Motorways is closed before running a command.
 
+Pass `--help` (or `-h`) to `.\replaygif.ps1` or anywhere in any subcommand (e.g., `.\replaygif.ps1 --help`, `.\replaygif.ps1 render --help`, `.\replaygif.ps1 play --help`) to print detailed usage, options, defaults, and examples to the console without building or executing anything.
+
 #### 1. Run the Automated Test Suite (`test`)
 Runs all end-to-end tests in a single headless GPU session, validates generated GIFs (binary structure + rendered pixel assertions), deletes temporary GIFs automatically, and checks `BepInEx/LogOutput.log` for errors:
 
@@ -68,7 +70,7 @@ Options: `--map`, `--fixture`, `--days`, `--seed`, `--mode` (`Normal`|`Expert`),
 Launches a visible Mini Motorways window (with save, stat, and Steam Cloud isolation active) and fast-forwards a preset long run directly into your target screen for rapid visual & UI iteration:
 
 ```powershell
-.\replaygif.ps1 play --state before-gameover   # live bustling city ~4.5s before Game Over
+.\replaygif.ps1 play --state before-gameover   # live bustling city paused right before Game Over
 .\replaygif.ps1 play --state gameover          # straight to Game Over screen on a full city
 .\replaygif.ps1 play --state editor            # straight into the Replay GIF Editor on a full city
 .\replaygif.ps1 play --map HongKong --days 30 --state editor

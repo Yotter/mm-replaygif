@@ -11,13 +11,39 @@ internal static class Program
 
     private static int Main(string[] args)
     {
-        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        if (args.Length == 0)
         {
             PrintUsage();
             return 0;
         }
 
-        string command = args[0].Trim().ToLowerInvariant();
+        string firstArg = args[0].Trim().ToLowerInvariant();
+        if (firstArg is "-h" or "--help")
+        {
+            PrintUsage();
+            return 0;
+        }
+
+        if (firstArg == "help")
+        {
+            if (args.Length >= 2)
+            {
+                return PrintCommandHelpOrUnknown(args[1].Trim().ToLowerInvariant());
+            }
+
+            PrintUsage();
+            return 0;
+        }
+
+        string command = firstArg;
+
+        // If --help or -h appears anywhere in the arguments, immediately print command help
+        // and exit without building, checking for a running game, or executing anything.
+        if (args.Skip(1).Any(IsHelpFlag))
+        {
+            return PrintCommandHelpOrUnknown(command);
+        }
+
         var (options, unexpectedArgs) = ParseArgs(args.Skip(1).ToArray());
         if (unexpectedArgs.Count > 0)
         {
@@ -413,8 +439,9 @@ internal static class Program
         string tempDir,
         Dictionary<string, string> opts)
     {
+        int timeoutSec = GetIntOpt(opts, "timeout", 90);
         var job = new Dictionary<string, string> { ["command"] = "list-maps" };
-        var (exitOk, result, rawLog) = ExecuteGameJob(gameDir, gameExe, logFile, tempDir, job, headless: true, timeoutSec: 90);
+        var (exitOk, result, rawLog) = ExecuteGameJob(gameDir, gameExe, logFile, tempDir, job, headless: true, timeoutSec);
         if (!exitOk || result == null || result.Status != "ok")
         {
             WriteError(result?.Summary ?? "Failed to query MapLibrary.");
@@ -681,6 +708,34 @@ internal static class Program
         Console.ForegroundColor = prev;
     }
 
+    private static bool IsHelpFlag(string arg) =>
+        arg.Equals("--help", StringComparison.OrdinalIgnoreCase) ||
+        arg.Equals("-h", StringComparison.OrdinalIgnoreCase);
+
+    private static int PrintCommandHelpOrUnknown(string command)
+    {
+        switch (command)
+        {
+            case "test":
+                PrintTestHelp();
+                return 0;
+            case "render":
+                PrintRenderHelp();
+                return 0;
+            case "play":
+                PrintPlayHelp();
+                return 0;
+            case "generate":
+                PrintGenerateHelp();
+                return 0;
+            case "list-maps":
+                PrintListMapsHelp();
+                return 0;
+            default:
+                return UnknownCommand(command);
+        }
+    }
+
     private static void PrintUsage()
     {
         Console.WriteLine(@"
@@ -688,56 +743,173 @@ ReplayGif CLI - Automated Testing, On-the-Spot GIF Rendering & Endgame Iteration
 
 Usage:
   .\replaygif.ps1 <command> [options]
+  .\replaygif.ps1 <command> --help
 
 Commands:
   test         Build mod & run full automated test suite (generates, verifies & deletes GIFs).
-               Options:
-                 --filter <text>      Run only test cases matching substring (e.g. trains, pips, ui)
-                 --keep-gifs          Keep generated GIFs in tests/output/suite_gifs/ instead of deleting
-                 --max-dim <px>       Capture dimension for suite GIFs (default: 480)
-                 --no-build           Skip building/deploying ReplayGif.dll first
-
   render       Generate a GIF on the spot using the active ReplayEngine implementation.
-               Options:
-                 --map <CityName>     Map name if generating on-the-fly (default: LosAngeles)
-                 --fixture <path>     Path to an existing .mmreplay fixture (quote paths with spaces)
-                 --days <n>           Target run days when generating (default: 16)
-                 --speed <25x|75x|200x>   Timelapse speed preset (default: 75x)
-                 --pips <none|overflow|all> Pip visibility mode (default: all)
-                 --theme <light|dark|standard> Theme selection (default: light)
-                 --colorblind         Apply Colorblind palette
-                 --fps <n>            Output framerate (default: 12)
-                 --max-dim <px>       Max output dimension (default: 960)
-                 --out <path.gif>     Output GIF file path
-                 --no-build
-
-  play         Launch Mini Motorways directly into a preset long run right before/after Game Over.
-               Options:
-                 --state <before-gameover|gameover|editor>  Target screen (default: gameover)
-                 --map <CityName>     Map name for preset (default: LosAngeles)
-                 --fixture <path>     Custom .mmreplay fixture (human or synthetic)
-                 --days <n>           Days for auto-generated preset (default: 25)
-                 --mode <Normal|Expert> Game mode (default: Normal)
-                 --no-build
-
+  play         Launch Mini Motorways directly into a preset/custom run before/after Game Over.
   generate     Programmatically play & save a deterministic .mmreplay run fixture.
-               Options:
-                 --map <CityName>     Map name (default: LosAngeles)
-                 --mode <Normal|Expert> Game mode (default: Normal)
-                 --days <n>           Target days before natural Game Over (default: 25)
-                 --seed <uint64>      Deterministic RNG seed (default: 20260401)
-                 --resume-at-day <n>  Capture mid-run StartedFromSavedGame snapshot at day N
-                 --out <path.mmreplay> Output fixture path
-
   list-maps    Query Mini Motorways' MapLibrary and print all maps & features (trains/boats/tunnels).
 
 Common Options:
-  --game-dir <path>   Override Mini Motorways install directory
+  --no-build          Skip building/deploying ReplayGif.dll first
+  --game-dir <path>   Override Mini Motorways install directory (or set MINI_MOTORWAYS_DIR)
   --timeout <sec>     Override process timeout in seconds
+  --help, -h          Print help for the CLI or a specific command without running anything
+
+Run '.\replaygif.ps1 <command> --help' for detailed options and examples for any command.
 
 In-game DebugMode Hotkeys:
   F6                  Toggle 10x gameplay fast-forward (with banner)
   F7                  Save current recorded run as a reusable .mmreplay fixture
+");
+    }
+
+    private static void PrintTestHelp()
+    {
+        Console.WriteLine(@"
+Command: test
+  Build & deploy ReplayGif.dll and run the automated end-to-end test suite in headless
+  GPU batchmode (-batchmode). Validates GIF binaries and rendered pixels, cleans up
+  temporary GIFs automatically, and checks BepInEx/LogOutput.log for errors.
+  Save, stat, and Steam Cloud isolation are always active.
+
+Usage:
+  .\replaygif.ps1 test [options]
+
+Options:
+  --filter <text>     Run only test cases whose name contains <text> (e.g. trains, pips, themes, ui)
+  --keep-gifs         Keep generated GIFs in tests/output/suite_gifs/ instead of deleting them
+  --max-dim <px>      Max capture dimension for suite GIFs (default: 480)
+  --no-build          Skip building and deploying ReplayGif.dll before running
+  --game-dir <path>   Override Mini Motorways install directory (or set MINI_MOTORWAYS_DIR)
+  --timeout <sec>     Process timeout in seconds (default: 360)
+  --help, -h          Print this help message and exit without running
+
+Examples:
+  .\replaygif.ps1 test
+  .\replaygif.ps1 test --filter pips
+  .\replaygif.ps1 test --keep-gifs --max-dim 960
+");
+    }
+
+    private static void PrintRenderHelp()
+    {
+        Console.WriteLine(@"
+Command: render
+  Render a GIF on the spot in headless GPU batchmode using the active ReplayEngine,
+  GifReplayEncoder, and ReplayThemeController implementation — either from an existing
+  .mmreplay fixture or by generating a fresh deterministic run on the fly.
+
+Usage:
+  .\replaygif.ps1 render [options]
+
+Options:
+  --fixture <path>              Path to an existing .mmreplay fixture (quote paths with spaces)
+  --map <CityName>              Map name when generating on the fly (default: LosAngeles)
+  --mode <Normal|Expert>        Game mode when generating on the fly (default: Normal)
+  --days <n>                    Target run days when generating on the fly (default: 16)
+  --seed <uint64>               Deterministic RNG seed when generating on the fly (default: 20260401)
+  --speed <25x|75x|200x>        Timelapse playback speed preset (default: 75x)
+  --pips <none|overflow|all>    Destination pin visibility mode (default: all)
+  --theme <light|dark|standard> Map color theme (default: light)
+  --colorblind                  Apply the player's Colorblind building palette
+  --fps <n>                     Output GIF framerate (default: 12)
+  --max-dim <px>                Max output width/height in pixels (default: 960)
+  --out <path.gif>              Output GIF file path (default: tests/output/<name>_<speed>_<pips>_<theme>.gif)
+  --no-build                    Skip building and deploying ReplayGif.dll before running
+  --game-dir <path>             Override Mini Motorways install directory (or set MINI_MOTORWAYS_DIR)
+  --timeout <sec>               Process timeout in seconds (default: 240)
+  --help, -h                    Print this help message and exit without running
+
+Examples:
+  .\replaygif.ps1 render --map LosAngeles --speed 75x --pips all --theme dark --out tests\output\la_dark.gif
+  .\replaygif.ps1 render --fixture ""C:\Users\...\Mini Motorways\ReplayFixtures\my_run.mmreplay"" --speed 200x --pips overflow --theme standard
+");
+    }
+
+    private static void PrintPlayHelp()
+    {
+        Console.WriteLine(@"
+Command: play
+  Launch a visible Mini Motorways window (with save, stat, and Steam Cloud isolation active)
+  and fast-forward a preset or custom .mmreplay run straight into an endgame state for
+  interactive visual and GIF editor iteration.
+
+Usage:
+  .\replaygif.ps1 play [options]
+
+Options:
+  --state <before-gameover|gameover|editor>
+                      Target screen/state (default: gameover).
+                      'before-gameover' (alias 'before') starts PAUSED right before Game Over.
+  --fixture <path>    Custom .mmreplay fixture (human-recorded via F7 or synthetic; quote paths with spaces)
+  --map <CityName>    Map name for auto-generated preset (default: LosAngeles)
+  --mode <Normal|Expert>
+                      Game mode for auto-generated preset (default: Normal)
+  --days <n>          Target days for auto-generated preset, cached in tests/fixtures/ (default: 35)
+  --seed <uint64>     Deterministic RNG seed for auto-generated preset (default: 20260401)
+  --no-build          Skip building and deploying ReplayGif.dll before running
+  --game-dir <path>   Override Mini Motorways install directory (or set MINI_MOTORWAYS_DIR)
+  --timeout <sec>     Startup/fast-forward timeout in seconds (default: 300)
+  --help, -h          Print this help message and exit without running
+
+Examples:
+  .\replaygif.ps1 play --state before-gameover
+  .\replaygif.ps1 play --state editor --map HongKong --days 30
+  .\replaygif.ps1 play --fixture ""C:\Users\...\Mini Motorways\ReplayFixtures\my_run.mmreplay"" --state gameover
+");
+    }
+
+    private static void PrintGenerateHelp()
+    {
+        Console.WriteLine(@"
+Command: generate
+  Programmatically play and save a deterministic .mmreplay run fixture using Mini Motorways'
+  real simulation engine (SyntheticRunGenerator) in headless mode.
+
+Usage:
+  .\replaygif.ps1 generate [options]
+
+Options:
+  --map <CityName>       Map name (default: LosAngeles)
+  --mode <Normal|Expert> Game mode (default: Normal)
+  --days <n>             Target days before letting the run reach natural Game Over (default: 35)
+  --target-score <n>     Minimum score to reach before letting the run expire (default: 0)
+  --seed <uint64>        Deterministic RNG seed (default: 20260401)
+  --resume-at-day <n>    Capture mid-run StartedFromSavedGame snapshot at day N (default: 0)
+  --out <path.mmreplay>  Output fixture path (default: tests/fixtures/<map>_<mode>_d<days>.mmreplay)
+  --no-build             Skip building and deploying ReplayGif.dll before running
+  --game-dir <path>      Override Mini Motorways install directory (or set MINI_MOTORWAYS_DIR)
+  --timeout <sec>        Process timeout in seconds (default: 240)
+  --help, -h             Print this help message and exit without running
+
+Examples:
+  .\replaygif.ps1 generate --map London --days 30 --out tests\fixtures\london_d30.mmreplay
+  .\replaygif.ps1 generate --map LosAngeles --days 14 --resume-at-day 5 --out tests\fixtures\la_resumed.mmreplay
+");
+    }
+
+    private static void PrintListMapsHelp()
+    {
+        Console.WriteLine(@"
+Command: list-maps
+  Query Mini Motorways' MapLibrary in headless mode and print all available maps along
+  with their feature capabilities (trains, boats/ferries, tunnels, etc.).
+
+Usage:
+  .\replaygif.ps1 list-maps [options]
+
+Options:
+  --no-build          Skip building and deploying ReplayGif.dll before running
+  --game-dir <path>   Override Mini Motorways install directory (or set MINI_MOTORWAYS_DIR)
+  --timeout <sec>     Process timeout in seconds (default: 90)
+  --help, -h          Print this help message and exit without running
+
+Examples:
+  .\replaygif.ps1 list-maps
+  .\replaygif.ps1 list-maps --no-build
 ");
     }
 
