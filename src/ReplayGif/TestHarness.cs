@@ -45,9 +45,12 @@ namespace ReplayGif
         private static readonly FieldInfo StartupMenuGameField = AccessTools.Field(typeof(StartupScreen), "_menuGame");
         private static readonly FieldInfo StartupMenuPlacementField = AccessTools.Field(typeof(StartupScreen), "_menuPlacementDefinition");
         private static readonly FieldInfo SimClockField = AccessTools.Field(typeof(Simulation), "_clock");
+        private static readonly FieldInfo SimCommandsField = AccessTools.Field(typeof(Simulation), "_commands");
+        private static readonly FieldInfo ViewClientOnFirstFrameField = AccessTools.Field(typeof(ViewClient), "_onFirstFrame");
         private static readonly FieldInfo PlayingBackSimJournalField = AccessTools.Field(typeof(MotorwaysGame), "_playingBackSimJournal");
         private static readonly FieldInfo ContainerNewCityField = AccessTools.Field(typeof(GameContainerScreen), "_newCity");
         private static readonly FieldInfo GameOverCanvasGroupField = AccessTools.Field(typeof(BaseScalingScreen), "_canvasGroup");
+        private static readonly FieldInfo ThemeDatabaseCurrentMapField = AccessTools.Field(typeof(MotorwaysThemeDatabase), "_currentMapDefinition");
 
         private Dictionary<string, string> _job;
         private string _resultPath;
@@ -127,13 +130,15 @@ namespace ReplayGif
             var extraFields = new Dictionary<string, string>();
             var totalSw = Stopwatch.StartNew();
 
-            // 1. Wait cleanly for AppRuntime, ScreenStack, MapDatabase, and MainMenu startup.
+            // 1. Wait cleanly for AppRuntime, ScreenStack, MapDatabase, and MainMenu to finish transitioning in.
+            // IMPORTANT: Do NOT break out early while StartupScreen is still in its Hold stage or transitioning,
+            // otherwise StartupScreen.Tick() can later push MainMenuScreen on top of a launched InGame screen!
             IScope appScope = null;
             ScreenStack screenStack = null;
             MapDatabase mapDb = null;
 
-            float waitTime = 0f;
-            while (waitTime < 45f)
+            var bootSw = Stopwatch.StartNew();
+            while (bootSw.Elapsed.TotalSeconds < 45.0)
             {
                 AppRuntime runtime = FindObjectOfType<AppRuntime>();
                 appScope = runtime?.App?.Scope;
@@ -150,15 +155,15 @@ namespace ReplayGif
                     }
 
                     if (screenStack != null && mapDb != null && mapDb.MapLibrary != null &&
+                        !screenStack.AreAnyScreensTransitioning &&
                         (screenStack.IsScreenActive(ScreenStack.MotorwaysScreen.MainMenu) ||
                          screenStack.IsScreenActive(ScreenStack.MotorwaysScreen.MapSelect) ||
-                         (screenStack.IsScreenActive(ScreenStack.MotorwaysScreen.Startup) && waitTime > 6f)))
+                         (screenStack.IsScreenActive(ScreenStack.MotorwaysScreen.Startup) && bootSw.Elapsed.TotalSeconds > 20.0)))
                     {
                         break;
                     }
                 }
 
-                waitTime += Time.unscaledDeltaTime;
                 yield return null;
             }
 
@@ -599,6 +604,13 @@ namespace ReplayGif
             bool wantBeforeGameOver = state == "before-gameover" || state == "before";
             bool wantEditor = state == "editor";
 
+            // Ensure any previous screen transitions (e.g., Startup -> MainMenu) are completely finished.
+            var preStartSw = Stopwatch.StartNew();
+            while (screenStack.AreAnyScreensTransitioning && preStartSw.Elapsed.TotalSeconds < 15.0)
+            {
+                yield return null;
+            }
+
             // 1. Start a real live game via GameStarter, injecting the exact recorded command log at Start().
             PendingLiveRecording = recording;
             SuppressLiveGameOverDuringFastForward = true;
@@ -612,10 +624,9 @@ namespace ReplayGif
                 yield break;
             }
 
-            float wait = 0f;
-            while (!starter.CanStart && wait < 20f)
+            var loadSw = Stopwatch.StartNew();
+            while (!starter.CanStart && loadSw.Elapsed.TotalSeconds < 25.0)
             {
-                wait += Time.unscaledDeltaTime;
                 yield return null;
             }
 
@@ -630,17 +641,16 @@ namespace ReplayGif
             // Wait for GameContainerScreen to finish starting the live MotorwaysGame.
             GameContainerScreen container = null;
             MotorwaysGame liveGame = null;
-            wait = 0f;
-            while (wait < 20f)
+            var initSw = Stopwatch.StartNew();
+            while (initSw.Elapsed.TotalSeconds < 25.0)
             {
-                container = appScope.Get<GameContainerScreen>();
+                container = screenStack.GetActiveScreen<GameContainerScreen>() ?? appScope.Get<GameContainerScreen>();
                 liveGame = container != null ? container.GetActiveGame() as MotorwaysGame : null;
                 if (liveGame != null && !screenStack.AreAnyScreensTransitioning)
                 {
                     break;
                 }
 
-                wait += Time.unscaledDeltaTime;
                 yield return null;
             }
 
@@ -661,101 +671,210 @@ namespace ReplayGif
             // AlignDrivewayEdit / EditTileCommand during fast-forward!
             ISimulation sim = liveGame.Simulation;
             Clock simClock = SimClockField?.GetValue(sim) as Clock;
+            ClockModel clockModel = sim.GetModel<ClockModel>();
+            SimulationConstantsData simConstants = liveGame.Scope.Get<SimulationConstantsData>();
             ViewClient viewClient = liveGame.Scope.Get<ViewClient>();
 
             container.SetGameSuspended(true);
+            viewClient?.SetAllGameObjectsEnabled(false);
             sim.IsPaused = false;
             PlayingBackSimJournalField?.SetValue(liveGame, true);
 
-            // Aim ~45 frames (~4.5 in-game seconds) before Game Over for 'before-gameover',
-            // or right to FinalFrameCount - 3 for 'gameover'/'editor' so the real GameOverScreen fires cleanly.
-            int stopOffset = wantBeforeGameOver ? 45 : 3;
+            // For 'before-gameover', stop ~5 in-game seconds before FinalSimTime (ignoring any
+            // player-paused frames at the end of a human recording) AND never overshoot past 85%
+            // of MaxOvercrowdTime in the closing seconds. For 'gameover'/'editor', stop right at
+            // the end so organic GameOverScreen fires cleanly.
+            double stopSimTime = wantBeforeGameOver
+                ? Math.Max((double)recording.InitialSimTime + 1.0, (double)recording.FinalSimTime - 5.0)
+                : double.MaxValue;
+            int stopOffset = wantBeforeGameOver ? 15 : 2;
             int targetFrame = Math.Max(recording.InitialFrameCount + 5, recording.FinalFrameCount - stopOffset);
+            Fix64 maxOvercrowd = simConstants != null ? simConstants.MaxOvercrowdTime : (Fix64)50f;
+            Fix64 beforeGoOvercrowdThreshold = maxOvercrowd * (Fix64)0.85f;
+            double nearEndSimTime = (double)recording.FinalSimTime - 15.0;
 
-            int stepsThisFrame = 0;
+            var ffSliceSw = Stopwatch.StartNew();
             int safety = 0;
-            while (simClock != null && simClock.FrameCount < targetFrame && safety < 100000)
+            const int MaxFastForwardSteps = 2000000;
+            while (simClock != null && simClock.FrameCount < targetFrame && safety < MaxFastForwardSteps)
             {
+                if (wantBeforeGameOver && clockModel != null)
+                {
+                    double curSimTime = (double)clockModel.Time;
+                    if (curSimTime >= stopSimTime)
+                    {
+                        break;
+                    }
+
+                    if (curSimTime >= nearEndSimTime && HasDestinationAtOrAboveOvercrowd(sim, beforeGoOvercrowdThreshold))
+                    {
+                        break;
+                    }
+                }
+
                 sim.Step();
                 safety++;
-                stepsThisFrame++;
-                if (stepsThisFrame >= 300)
+
+                // Yield on an ~80ms wall-clock budget instead of every 300 steps so long human runs
+                // (50k-100k+ frames) fast-forward in a few seconds while keeping Windows responsive.
+                if ((safety & 255) == 0 && ffSliceSw.ElapsedMilliseconds >= 80)
                 {
-                    stepsThisFrame = 0;
                     yield return null;
+                    ffSliceSw.Restart();
                 }
             }
 
-            // Sync all visuals (motorway meshes, buildings, roads, vehicles, camera) after fast-forward!
-            var tickInterval = new TimeInterval { Scale = TimeScale.Single, IsPaused = false, Delta = 0.05f, UnsyncedDelta = 0.05f };
+            // Re-enable all live views and snap them cleanly into their post-fast-forward state.
+            // Setting _onFirstFrame = true for the first tick mirrors Mini Motorways' saved-game
+            // resume path (TransitionStyle.Snap), preventing vanilla TileView.SetNodeState NRE
+            // when a brand-new TileView already has a mothballed road on its very first Tick().
+            viewClient?.SetAllGameObjectsEnabled(true);
+            var tickInterval = new TimeInterval { Scale = TimeScale.Single, IsPaused = false, Delta = 0.2f, UnsyncedDelta = 0.2f };
             if (viewClient != null)
             {
-                for (int i = 0; i < 6; i++)
+                ViewClientOnFirstFrameField?.SetValue(viewClient, true);
+                for (int i = 0; i < 10; i++)
                 {
                     viewClient.Tick(tickInterval, 0f);
                 }
             }
 
-            // Restore live play state so upgrades/Game Over behave 100% normally from here on!
-            PlayingBackSimJournalField?.SetValue(liveGame, false);
-            SuppressLiveGameOverDuringFastForward = false;
-
-            // Install the full recorded run into RunRecorder so Replay GIF Editor has Frame 0 -> Game Over!
-            RunRecorder.LoadExternalRecording(recording);
-            if (wantBeforeGameOver)
+            // CRITICAL: Each replayed SelectUpgradeCommand decrements UpgradeDatabaseModel.numChoicesMade
+            // without GameUpgradeScreen incrementing it first, leaving numChoicesMade negative (e.g. -3).
+            // Once PlayingBackSimJournal is cleared, GameplayEventHandler checks
+            // (pendingUpgradeChoices.Count > numChoicesMade), which evaluates 0 > -3 == true and tries to
+            // open GameUpgradeScreen on an empty list (or pop an upgrade screen over endgame)!
+            // Resetting numChoicesMade to 0 restores exact parity with live play.
+            UpgradeDatabaseModel upgrades = sim.GetModel<UpgradeDatabaseModel>();
+            int prevChoicesMade = upgrades != null ? upgrades.numChoicesMade : 0;
+            int pendingUpgrades = upgrades?.pendingUpgradeChoices != null ? upgrades.pendingUpgradeChoices.Count : 0;
+            if (upgrades != null && upgrades.numChoicesMade < 0)
             {
-                // Keep recording any extra commands the player makes during the last ~4.5 seconds!
-                recording.IsFinalized = false;
-                AttachLiveRecorder(sim, simClock, sim.GetModel<ClockModel>());
+                upgrades.numChoicesMade = 0;
             }
 
-            container.SetGameSuspended(false);
-            sim.IsPaused = false;
+            SuppressLiveGameOverDuringFastForward = false;
 
             if (wantBeforeGameOver)
             {
+                PlayingBackSimJournalField?.SetValue(liveGame, false);
+
+                // Discard any leftover future recorded commands (especially SetPausedCommand(false))
+                // so sitting paused cannot advance into an old unpause/edit command and lose the run.
+                ClearScheduledSimulationCommands(sim);
+
+                // Pause cleanly via Mini Motorways' native VCR pause button so the top-right clock
+                // UI shows Paused and zero simulation time passes until the user presses Space / Play.
+                GameUIScreen gameUi = liveGame.Scope.Get<GameUIScreen>();
+                if (gameUi != null)
+                {
+                    gameUi.OnPausePressed();
+                    // Execute the newly scheduled SetPausedCommand(true) immediately so sim.IsPaused
+                    // is already true before GameContainerScreen resumes ticking.
+                    sim.Step();
+                }
+                else
+                {
+                    sim.IsPaused = true;
+                }
+
+                // Install full run history into RunRecorder and keep tracking any edits/play after unpause.
+                RunRecorder.LoadExternalRecording(recording);
+                recording.IsFinalized = false;
+                AttachLiveRecorder(sim, simClock, clockModel);
+
+                container.SetGameSuspended(false);
+                Plugin.Log?.LogInfo(
+                    $"TestHarness [play/before-gameover]: ready & PAUSED at frame={simClock?.FrameCount}, " +
+                    $"simTime={(clockModel != null ? (double)clockModel.Time : 0):F1}s/{(double)recording.FinalSimTime:F1}s, " +
+                    $"isPaused={sim.IsPaused}, hasGameEnded={liveGame.HasGameEnded}, upgrades(pending={pendingUpgrades}, resetChoicesFrom={prevChoicesMade}).");
                 onDone(true, null);
                 yield break;
             }
 
-            // For 'gameover' and 'editor': step the remaining ~3-30 frames until organic GameOverScreen appears!
-            wait = 0f;
+            // Install the full recorded run into RunRecorder so Replay GIF Editor has Frame 0 -> Game Over!
+            RunRecorder.LoadExternalRecording(recording);
+
+            // Keep GameContainerScreen suspended and PlayingBackSimJournal = true while stepping the final
+            // frames to organic GameOverScreen so neither GameUpgradeScreen nor live input can interrupt
+            // the InGame -> GameOver transition! DestinationModel.OnOvercrowded() pushes GameOverScreen
+            // synchronously inside sim.Step() via GameplayEventHandler.
             int extraSteps = 0;
-            while (!screenStack.IsScreenActive(ScreenStack.MotorwaysScreen.GameOver) && wait < 15f)
+            const int MaxExtraGameOverSteps = 2000;
+            var goTriggerSw = Stopwatch.StartNew();
+            while (!screenStack.IsScreenActive(ScreenStack.MotorwaysScreen.GameOver) &&
+                   goTriggerSw.Elapsed.TotalSeconds < 20.0)
             {
-                if (extraSteps < 80 && !liveGame.HasGameEnded)
+                if (extraSteps < MaxExtraGameOverSteps && !liveGame.HasGameEnded)
                 {
-                    sim.Step();
-                    extraSteps++;
+                    for (int s = 0; s < 5 && extraSteps < MaxExtraGameOverSteps && !liveGame.HasGameEnded; s++)
+                    {
+                        sim.IsPaused = false;
+                        sim.Step();
+                        extraSteps++;
+                        if (screenStack.IsScreenActive(ScreenStack.MotorwaysScreen.GameOver))
+                        {
+                            break;
+                        }
+                    }
                 }
 
-                wait += Time.unscaledDeltaTime;
+                if (screenStack.IsScreenActive(ScreenStack.MotorwaysScreen.GameOver))
+                {
+                    break;
+                }
+
                 yield return null;
             }
+
+            PlayingBackSimJournalField?.SetValue(liveGame, false);
+            container.SetGameSuspended(false);
 
             // Ensure finalized full recording is installed for Replay GIF Editor.
             recording.IsFinalized = true;
             RunRecorder.LoadExternalRecording(recording);
 
-            // Wait for GameOverScreen transition + photo/replay button animation to complete.
-            wait = 0f;
+            // Wait for GameOverScreen transition + photo/replay button animation + screen interaction
+            // to complete. Use real wall-clock Stopwatch (up to 25s) so heavy frame spikes in -batchmode
+            // cannot burn the wait budget faster than Unity's clamped Time.deltaTime advances WaitForSeconds.
+            var goAnimSw = Stopwatch.StartNew();
             GameOverScreen gameOverScreen = null;
-            while (wait < 12f)
+            while (goAnimSw.Elapsed.TotalSeconds < 25.0)
             {
                 gameOverScreen = screenStack.GetActiveScreen<GameOverScreen>();
-                if (gameOverScreen != null && !screenStack.AreAnyScreensTransitioning &&
-                    gameOverScreen.photoModeButtonAnchor != null && gameOverScreen.photoModeButtonAnchor.activeSelf)
+                DelegateCanvasGroup gosDelegateCg = gameOverScreen != null
+                    ? GameOverCanvasGroupField?.GetValue(gameOverScreen) as DelegateCanvasGroup
+                    : null;
+                CanvasGroup gosCg = gosDelegateCg != null ? gosDelegateCg.CanvasGroup : null;
+                bool interactionReady = gosCg == null || (gosCg.interactable && gosCg.blocksRaycasts);
+
+                if (gameOverScreen != null &&
+                    !screenStack.AreAnyScreensTransitioning &&
+                    gameOverScreen.photoModeButtonAnchor != null &&
+                    gameOverScreen.photoModeButtonAnchor.activeSelf &&
+                    interactionReady)
                 {
                     break;
                 }
 
-                wait += Time.unscaledDeltaTime;
                 yield return null;
             }
 
+            double maxOc = GetMaxOvercrowdingTime(sim);
+            Plugin.Log?.LogInfo(
+                $"TestHarness [live/{state}]: post-FF frame={simClock?.FrameCount}/{recording.FinalFrameCount}, " +
+                $"extraSteps={extraSteps}, maxOvercrowd={maxOc:F2}/{(double)maxOvercrowd:F1}, " +
+                $"hasGameEnded={liveGame.HasGameEnded}, topScreen={screenStack.GetTopActiveScreenType()}, " +
+                $"upgrades(pending={pendingUpgrades}, resetChoicesFrom={prevChoicesMade}), " +
+                $"goFound={gameOverScreen != null}, photoActive={gameOverScreen?.photoModeButtonAnchor?.activeSelf ?? false}, " +
+                $"animWait={goAnimSw.Elapsed.TotalSeconds:F1}s.");
+
             if (gameOverScreen == null)
             {
-                onDone(false, "GameOverScreen did not appear after reaching endgame.");
+                onDone(false,
+                    $"GameOverScreen did not appear after reaching endgame " +
+                    $"(frame={simClock?.FrameCount}/{recording.FinalFrameCount}, extraSteps={extraSteps}, " +
+                    $"maxOvercrowd={maxOc:F2}/{(double)maxOvercrowd:F1}, hasGameEnded={liveGame.HasGameEnded}, topScreen={screenStack.GetTopActiveScreenType()}).");
                 yield break;
             }
 
@@ -778,6 +897,54 @@ namespace ReplayGif
             RecorderTrackedSimField?.SetValue(null, sim);
             RecorderCachedClockField?.SetValue(null, clock);
             RecorderCachedClockModelField?.SetValue(null, clockModel);
+        }
+
+        private static bool HasDestinationAtOrAboveOvercrowd(ISimulation sim, Fix64 threshold)
+        {
+            if (sim == null) return false;
+            foreach (DestinationModel dest in sim.GetModels<DestinationModel>())
+            {
+                if (dest != null && dest.isActive && dest.IsOvercrowding &&
+                    dest.CurrentFrame.OvercrowdingTime >= threshold)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static double GetMaxOvercrowdingTime(ISimulation sim)
+        {
+            if (sim == null) return 0.0;
+            double maxVal = 0.0;
+            foreach (DestinationModel dest in sim.GetModels<DestinationModel>())
+            {
+                if (dest != null && dest.isActive)
+                {
+                    double t = (double)dest.CurrentFrame.OvercrowdingTime;
+                    if (t > maxVal) maxVal = t;
+                }
+            }
+
+            return maxVal;
+        }
+
+        private static void ClearScheduledSimulationCommands(ISimulation sim)
+        {
+            if (sim == null || SimCommandsField == null) return;
+            if (SimCommandsField.GetValue(sim) is List<Command> cmds && cmds.Count > 0)
+            {
+                for (int i = 0; i < cmds.Count; i++)
+                {
+                    if (cmds[i] != null)
+                    {
+                        try { sim.Scope.Release(cmds[i]); } catch { }
+                    }
+                }
+
+                cmds.Clear();
+            }
         }
 
         // =====================================================================
@@ -1400,6 +1567,7 @@ namespace ReplayGif
                         MotorwaysThemeDatabase themeDb = appScope.Get<MotorwaysThemeDatabase>();
                         ActivePlayer player = appScope.Get<ActivePlayer>();
                         MotorwaysThemePreference origPref = themeDb != null ? themeDb.ThemePreference : MotorwaysThemePreference.Colorful;
+                        MapDefinition origMapDef = themeDb != null ? ThemeDatabaseCurrentMapField?.GetValue(themeDb) as MapDefinition : null;
                         bool origCb = player != null && player.IsColorblindModeEnabled;
 
                         float lumLight = 0f, lumDark = 0f, lumStd = 0f, lumDarkCb = 0f;
@@ -1443,6 +1611,28 @@ namespace ReplayGif
                                         break;
                                     }
 
+                                    // Verify the recording's map theme (LosAngeles_Theme_*) was bound rather than Menu_Theme_*.
+                                    if (string.IsNullOrEmpty(res.AppliedThemeName) ||
+                                        res.AppliedThemeName.IndexOf("LosAngeles", StringComparison.OrdinalIgnoreCase) < 0)
+                                    {
+                                        err = $"Theme {runs[i].Tag} applied wrong theme '{res.AppliedThemeName}' (expected LosAngeles theme, not Menu theme).";
+                                        break;
+                                    }
+
+                                    // Verify interaction circle colors are opaque on the applied theme (Menu_Theme_Dark has alpha=0).
+                                    Theme appliedTheme = themeDb != null ? themeDb.TargetTheme : null;
+                                    if (appliedTheme != null)
+                                    {
+                                        float rbA = appliedTheme.GetColor(ThemedMaterialType.RoundaboutInteraction, "_Color").a;
+                                        float tlA = appliedTheme.GetColor(ThemedMaterialType.TrafficLightInteraction, "_Color").a;
+                                        float mwA = appliedTheme.GetColor(ThemedMaterialType.MotorwayInteraction, "_Color").a;
+                                        if (rbA < 0.9f || tlA < 0.9f || mwA < 0.9f)
+                                        {
+                                            err = $"Theme {runs[i].Tag} ('{res.AppliedThemeName}') had transparent interaction circle colors (rbA={rbA:F2}, tlA={tlA:F2}, mwA={mwA:F2}).";
+                                            break;
+                                        }
+                                    }
+
                                     string gifFile = Path.Combine(tempDir, $"theme_{runs[i].Tag}.gif");
                                     File.WriteAllBytes(gifFile, res.EncodedBytes);
                                     if (!keepGifs) TryDeleteFile(gifFile);
@@ -1460,6 +1650,8 @@ namespace ReplayGif
                             if (player != null) player.IsColorblindModeEnabled = origCb;
                         }
 
+                        MapDefinition restoredMapDef = themeDb != null ? ThemeDatabaseCurrentMapField?.GetValue(themeDb) as MapDefinition : null;
+
                         if (err != null)
                         {
                             report.Fail(err);
@@ -1472,13 +1664,17 @@ namespace ReplayGif
                         {
                             report.Fail($"ThemePreference not restored: expected {origPref}, got {themeDb.ThemePreference}.");
                         }
+                        else if (origMapDef != null && !ReferenceEquals(restoredMapDef, origMapDef))
+                        {
+                            report.Fail($"ThemeDatabase._currentMapDefinition not restored: expected '{origMapDef.cityName}', got '{restoredMapDef?.cityName ?? "null"}'.");
+                        }
                         else if (lumLight <= lumDark + 15f)
                         {
                             report.Fail($"Expected Light theme to be brighter than Dark theme (Light lum={lumLight:F1}, Dark lum={lumDark:F1}).");
                         }
                         else
                         {
-                            report.Pass($"Themes rendered & restored cleanly (lum: Light={lumLight:F1}, Dark={lumDark:F1}, Std={lumStd:F1}, Dark+CB={lumDarkCb:F1}).");
+                            report.Pass($"Themes bound LosAngeles palettes with opaque interaction circles & restored cleanly (lum: Light={lumLight:F1}, Dark={lumDark:F1}, Std={lumStd:F1}, Dark+CB={lumDarkCb:F1}).");
                         }
                     }
 
@@ -1486,7 +1682,127 @@ namespace ReplayGif
                     cases.Add(report);
                 }
 
-                // --- 15. Live GameOver Screen, Replay Button Placement/Sprite, Editor UI Toggles & Camera Restoration ---
+                // --- 15. Upgrade Visuals: Motorway Number Shields & Interaction Circles (All Pip Modes + Dark Theme) ---
+                if (ShouldRun("upgrade_visuals_motorway_numbers_and_interaction_circles"))
+                {
+                    var report = new TestCaseReport { Name = "upgrade_visuals_motorway_numbers_and_interaction_circles" };
+                    var sw = Stopwatch.StartNew();
+
+                    // Obtain or generate deterministic Day-35 LosAngeles run (builds Motorways + Roundabout + TrafficLights).
+                    RunRecording mwRecording = null;
+                    RunFixtureMetadata mwMeta = null;
+                    string cachedMw = !string.IsNullOrEmpty(fixtureCacheDir)
+                        ? Path.Combine(fixtureCacheDir, "preset_losangeles_normal_d35.mmreplay")
+                        : "";
+                    if (!string.IsNullOrEmpty(cachedMw) && File.Exists(cachedMw))
+                    {
+                        mwRecording = ReplayFixtureIO.Load(cachedMw, library, out mwMeta);
+                    }
+                    else
+                    {
+                        var mwReq = new SyntheticRunRequest
+                        {
+                            CityName = "LosAngeles",
+                            Mode = GameMode.Normal,
+                            Seed = 20260401UL,
+                            TargetDays = 35,
+                            MaxFrames = 14000,
+                            ForceExpireAfterTarget = true
+                        };
+                        SyntheticRunOutput genOut = null;
+                        yield return SyntheticRunGenerator.GenerateRunCoroutine(this, appScope, mwReq, o => genOut = o);
+                        if (genOut != null && genOut.Succeeded)
+                        {
+                            mwRecording = genOut.Recording;
+                            mwMeta = genOut.Metadata;
+                            if (!string.IsNullOrEmpty(cachedMw))
+                            {
+                                ReplayFixtureIO.Save(cachedMw, mwRecording, mwMeta);
+                            }
+                        }
+                    }
+
+                    if (mwRecording == null || !mwRecording.HasValidReplayData)
+                    {
+                        report.Fail("Could not load or generate Day-35 LosAngeles recording with motorways.");
+                    }
+                    else if (mwMeta != null && (mwMeta.MotorwaysBuilt < 1 || mwMeta.RoundaboutsBuilt < 1 || mwMeta.TrafficLightsBuilt < 1))
+                    {
+                        report.Fail($"Fixture did not exercise all upgrade visual types (Mw={mwMeta.MotorwaysBuilt}, Rb={mwMeta.RoundaboutsBuilt}, TL={mwMeta.TrafficLightsBuilt}).");
+                    }
+                    else
+                    {
+                        var opts = new ReplayRenderOptions
+                        {
+                            SpeedPreset = ReplaySpeedPreset.Fast200x,
+                            PipMode = ReplayPipMode.None,
+                            ThemeChoice = ReplayThemeChoice.Dark,
+                            MaxCaptureDimension = Math.Max(maxDim, 640)
+                        };
+
+                        using (var tc = new ReplayThemeController(appScope, mwRecording.MapDefinition))
+                        {
+                            var insp = new InspectingReplayEncoder(new GifReplayEncoder(), keepFrameSnapshots: true);
+                            ReplayRenderResult res = null;
+                            yield return ReplayEngine.RenderReplayCoroutine(
+                                this, appScope, mwRecording, opts, tc, insp,
+                                cachedCityPrefab: null, onCityPrefabLoaded: null,
+                                isCancelled: () => false, onProgress: null, onComplete: r => res = r);
+
+                            if (res == null || !res.Succeeded || res.EncodedBytes == null)
+                            {
+                                report.Fail($"Dark PipMode.None render failed: {res?.ErrorMessage ?? "null"}");
+                            }
+                            else
+                            {
+                                int whitePixels = 0;
+                                if (insp.FrameSnapshots.Count > 0)
+                                {
+                                    Color32[] lastFrame = insp.FrameSnapshots[insp.FrameSnapshots.Count - 1];
+                                    for (int p = 0; p < lastFrame.Length; p++)
+                                    {
+                                        Color32 c = lastFrame[p];
+                                        if (c.r >= 220 && c.g >= 220 && c.b >= 220)
+                                        {
+                                            whitePixels++;
+                                        }
+                                    }
+                                }
+
+                                string gifFile = Path.Combine(tempDir, "upgrade_visuals_dark_none.gif");
+                                File.WriteAllBytes(gifFile, res.EncodedBytes);
+                                if (!keepGifs) TryDeleteFile(gifFile);
+                                res.DestroyPreviewTextures();
+
+                                if (!res.HadActiveMotorwayHandles)
+                                {
+                                    report.Fail("Expected active MotorwayHandleView world-space canvases during motorway replay.");
+                                }
+                                else if (res.ExposedUpgradeVisualLayerCount < 5)
+                                {
+                                    report.Fail($"Expected >= 5 layer-5 upgrade visual objects exposed to captureCam, got {res.ExposedUpgradeVisualLayerCount}.");
+                                }
+                                else if (res.RestoredLayerCount < res.ExposedUpgradeVisualLayerCount)
+                                {
+                                    report.Fail($"Modified layers were not restored cleanly ({res.RestoredLayerCount} restored vs {res.ExposedUpgradeVisualLayerCount} exposed).");
+                                }
+                                else if (whitePixels < 20)
+                                {
+                                    report.Fail($"Expected crisp white motorway badge / interaction circle pixels in Dark PipMode.None frame, found only {whitePixels}px.");
+                                }
+                                else
+                                {
+                                    report.Pass($"Motorway numbers & interaction circles rendered in Dark PipMode.None (Mw={mwMeta?.MotorwaysBuilt}, Rb={mwMeta?.RoundaboutsBuilt}, TL={mwMeta?.TrafficLightsBuilt}, exposed={res.ExposedUpgradeVisualLayerCount}, restored={res.RestoredLayerCount}, whitePx={whitePixels}).");
+                                }
+                            }
+                        }
+                    }
+
+                    report.DurationSeconds = sw.Elapsed.TotalSeconds;
+                    cases.Add(report);
+                }
+
+                // --- 16. Live GameOver Screen, Replay Button Placement/Sprite, Editor UI Toggles & Camera Restoration ---
                 if (ShouldRun("ui_gameover_button_editor_and_camera_restore"))
                 {
                     yield return EnsureLosAngelesRecording();
@@ -1553,10 +1869,9 @@ namespace ReplayGif
                                 else
                                 {
                                     // Wait for initial preview render to complete.
-                                    float w = 0f;
-                                    while (editor != null && editor.TestIsRendering && w < 45f)
+                                    var renderSw = Stopwatch.StartNew();
+                                    while (editor != null && editor.TestIsRendering && renderSw.Elapsed.TotalSeconds < 60.0)
                                     {
-                                        w += Time.unscaledDeltaTime;
                                         yield return null;
                                     }
 
@@ -1566,11 +1881,11 @@ namespace ReplayGif
                                     editor.TestTriggerPips(ReplayPipMode.All);
                                     yield return null;
                                     editor.TestTriggerTheme(ReplayThemeChoice.Dark);
+                                    yield return null;
 
-                                    w = 0f;
-                                    while (editor != null && editor.TestIsRendering && w < 45f)
+                                    renderSw.Restart();
+                                    while (editor != null && editor.TestIsRendering && renderSw.Elapsed.TotalSeconds < 60.0)
                                     {
-                                        w += Time.unscaledDeltaTime;
                                         yield return null;
                                     }
 
@@ -1581,10 +1896,9 @@ namespace ReplayGif
 
                                     // Close via Back button!
                                     editor.TestTriggerClose();
-                                    w = 0f;
-                                    while (ReplayGifEditorUI.ActiveInstance != null && w < 5f)
+                                    renderSw.Restart();
+                                    while (ReplayGifEditorUI.ActiveInstance != null && renderSw.Elapsed.TotalSeconds < 10.0)
                                     {
-                                        w += Time.unscaledDeltaTime;
                                         yield return null;
                                     }
 
@@ -1600,10 +1914,16 @@ namespace ReplayGif
                                         1f);
                                     float rotDelta = (float)(2.0 * Math.Acos(qDot) * (180.0 / Math.PI));
                                     float orthoDelta = Mathf.Abs(camOrthoBefore - gameCamera.OrthographicSize);
-                                    CanvasGroup gosCg = GameOverCanvasGroupField?.GetValue(gos) as CanvasGroup;
+                                    DelegateCanvasGroup gosDelegateCg = GameOverCanvasGroupField?.GetValue(gos) as DelegateCanvasGroup;
+                                    CanvasGroup gosCg = gosDelegateCg != null ? gosDelegateCg.CanvasGroup : null;
                                     bool leakedCam = GameObject.Find("ReplayGifCaptureCamera") != null;
+                                    bool scoreFormatted = !string.IsNullOrEmpty(lineTwo) && !lineTwo.Contains("{Num}") && !lineTwo.Contains("{Day}");
 
-                                    if (replayY <= photoY)
+                                    if (!scoreFormatted)
+                                    {
+                                        report.Fail($"GameOverScreen score text was not populated cleanly (got '{lineTwo}').");
+                                    }
+                                    else if (replayY <= photoY)
                                     {
                                         report.Fail($"Replay button should be above Photo button (replayY={replayY:F2} <= photoY={photoY:F2}).");
                                     }
@@ -2241,6 +2561,15 @@ namespace ReplayGif
                 for (int i = 0; i < cases.Count; i++)
                 {
                     TestCaseReport c = cases[i];
+                    if (c.Passed)
+                    {
+                        Plugin.Log?.LogInfo($"TestHarness [PASS] {c.Name} ({c.DurationSeconds:F1}s): {c.Details}");
+                    }
+                    else
+                    {
+                        Plugin.Log?.LogWarning($"TestHarness [FAIL] {c.Name} ({c.DurationSeconds:F1}s): {c.Details}");
+                    }
+
                     if (i > 0) sb.Append(',');
                     sb.Append("\n    {");
                     sb.Append($"\"name\": \"{EscapeJson(c.Name)}\", ");

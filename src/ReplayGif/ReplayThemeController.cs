@@ -23,6 +23,9 @@ namespace ReplayGif
         private static readonly FieldInfo ThemePreferenceField =
             AccessTools.Field(typeof(MotorwaysThemeDatabase), "_themePreference");
 
+        private static readonly FieldInfo CurrentMapDefinitionField =
+            AccessTools.Field(typeof(MotorwaysThemeDatabase), "_currentMapDefinition");
+
         private static readonly FieldInfo BoundRenderersField =
             AccessTools.Field(typeof(ThemeMaterialCollection), "_boundRenderers");
 
@@ -41,6 +44,7 @@ namespace ReplayGif
         private readonly MapDefinition _mapDefinition;
 
         private readonly MotorwaysThemePreference _originalPreference;
+        private readonly MapDefinition _originalMapDefinition;
         private readonly bool _wasColorblindEnabled;
 
         private Theme _runtimeClonedTheme;
@@ -59,6 +63,10 @@ namespace ReplayGif
             _originalPreference = _themeDatabase != null
                 ? _themeDatabase.ThemePreference
                 : MotorwaysThemePreference.Colorful;
+
+            _originalMapDefinition = _themeDatabase != null
+                ? CurrentMapDefinitionField?.GetValue(_themeDatabase) as MapDefinition
+                : null;
 
             _wasColorblindEnabled =
                 (_activePlayer != null && _activePlayer.IsColorblindModeEnabled) ||
@@ -116,6 +124,14 @@ namespace ReplayGif
             }
             else
             {
+                // Ensure the theme database targets the recording's map (critical when rendering
+                // outside an active match such as CLI renders from Main Menu, where _currentMapDefinition
+                // is still the Menu map whose Dark theme leaves upgrade interaction circles transparent!).
+                if (_mapDefinition != null)
+                {
+                    _themeDatabase.SetCurrentMapDefinition(_mapDefinition, 0f);
+                }
+
                 // SavePreference = false, PlayAudio = false so player profile and audio are untouched.
                 _themeDatabase.SetThemePreference(basePref, saveThemePreference: false, playAudio: false, forceBlend: false);
                 _themeDatabase.UpdateThemeFromCurrentDefinition(true);
@@ -263,6 +279,10 @@ namespace ReplayGif
                 try
                 {
                     PruneDestroyedRenderers(_themeDatabase);
+                    if (_originalMapDefinition != null)
+                    {
+                        _themeDatabase.SetCurrentMapDefinition(_originalMapDefinition, 0f);
+                    }
                     _themeDatabase.SetThemePreference(_originalPreference, saveThemePreference: false, playAudio: false, forceBlend: false);
                     _themeDatabase.UpdateThemeFromCurrentDefinition(true);
                     _themeDatabase.SnapCurrentTransition();

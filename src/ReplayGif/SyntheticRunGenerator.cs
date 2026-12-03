@@ -459,6 +459,12 @@ namespace ReplayGif
                 {
                     try
                     {
+                        UpgradeDatabaseModel genUpgrades = simGame.Simulation?.GetModel<UpgradeDatabaseModel>();
+                        if (genUpgrades != null)
+                        {
+                            genUpgrades.numChoicesMade = 0;
+                        }
+
                         simGame.StopAudio();
                         simGame.ClearPathfinder();
                         if (cityDef != null && DebugRenderSetManagerField?.GetValue(simGame) is IDebugRenderSetManager dbgMgr)

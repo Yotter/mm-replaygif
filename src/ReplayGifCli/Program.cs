@@ -310,6 +310,7 @@ internal static class Program
         string state = GetOpt(opts, "state", "gameover").ToLowerInvariant();
         string days = GetOpt(opts, "days", "35");
         string seed = GetOpt(opts, "seed", "20260401");
+        int timeoutSec = GetIntOpt(opts, "timeout", 300);
 
         if (state is not ("before-gameover" or "before" or "gameover" or "editor"))
         {
@@ -366,7 +367,7 @@ internal static class Program
         Console.WriteLine($"Launched Mini Motorways (PID {proc.Id}). Waiting for endgame state '{state}'...");
         var sw = Stopwatch.StartNew();
         HarnessResult? res = null;
-        while (sw.Elapsed.TotalSeconds < 120)
+        while (sw.Elapsed.TotalSeconds < timeoutSec)
         {
             if (File.Exists(resultFile))
             {
@@ -396,6 +397,10 @@ internal static class Program
         if (res.Extra.TryGetValue("features", out string? feats) && !string.IsNullOrEmpty(feats))
         {
             Console.WriteLine($"        Features: {feats}");
+        }
+        if (state is "before-gameover" or "before")
+        {
+            Console.WriteLine("        Game started PAUSED right before Game Over (press Space or click Play to resume).");
         }
         Console.WriteLine("        Game window is open for interactive testing (press F7 anytime to export a human run fixture).");
         return 0;
@@ -695,7 +700,7 @@ Commands:
   render       Generate a GIF on the spot using the active ReplayEngine implementation.
                Options:
                  --map <CityName>     Map name if generating on-the-fly (default: LosAngeles)
-                 --fixture <path>     Path to a .mmreplay fixture (creates & caches if missing)
+                 --fixture <path>     Path to an existing .mmreplay fixture (quote paths with spaces)
                  --days <n>           Target run days when generating (default: 16)
                  --speed <25x|75x|200x>   Timelapse speed preset (default: 75x)
                  --pips <none|overflow|all> Pip visibility mode (default: all)

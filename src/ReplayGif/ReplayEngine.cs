@@ -37,6 +37,10 @@ namespace ReplayGif
         public int EncodedFrameCount;
         public readonly List<Texture2D> PreviewFrames = new List<Texture2D>();
         public float PreviewFrameInterval;
+        internal int ExposedUpgradeVisualLayerCount;
+        internal int RestoredLayerCount;
+        internal string AppliedThemeName;
+        internal bool HadActiveMotorwayHandles;
 
         public void DestroyPreviewTextures()
         {
@@ -60,6 +64,7 @@ namespace ReplayGif
     public static class ReplayEngine
     {
         private static readonly FieldInfo SimClockField = AccessTools.Field(typeof(Simulation), "_clock");
+        private static readonly FieldInfo ViewClientOnFirstFrameField = AccessTools.Field(typeof(ViewClient), "_onFirstFrame");
         private static readonly FieldInfo DestPinAnimatorField = AccessTools.Field(typeof(DestinationView), "_pinAnimatorToUse");
         private static readonly FieldInfo DestIsShowingPinsField = AccessTools.Field(typeof(DestinationView), "_isShowingPins");
         private static readonly FieldInfo PinAnimatorAnimatorField = AccessTools.Field(typeof(DestinationPinAnimatorView), "_animator");
@@ -327,6 +332,7 @@ namespace ReplayGif
 
                 // Force apply current theme to city static visuals as well.
                 Theme activeTheme = themeController?.GetCurrentTheme();
+                result.AppliedThemeName = activeTheme != null ? activeTheme.name : string.Empty;
                 if (activeTheme != null)
                 {
                     foreach (IThemeComponent tc in cityThemeComponents)
@@ -483,6 +489,20 @@ namespace ReplayGif
                         loggedTrailDiag = TryLogFirstVehicleTrailDiagnostics(replayViewClient);
                     }
 
+                    // Expose layer-5 (UI) motorway number badges and traffic-light / roundabout /
+                    // motorway-endpoint interaction circles onto captureCam in ALL pip modes,
+                    // matching both live gameplay and vanilla MovieScreen GIFs.
+                    int layersBeforeUpgrades = modifiedLayers.Count;
+                    bool hasHandleCanvases = EnsureUpgradeVisualsVisibleOnCaptureCamera(
+                        replayViewClient,
+                        captureCam,
+                        modifiedLayers);
+                    result.ExposedUpgradeVisualLayerCount += modifiedLayers.Count - layersBeforeUpgrades;
+                    if (hasHandleCanvases)
+                    {
+                        result.HadActiveMotorwayHandles = true;
+                    }
+
                     // Sync pin counts to exact simulation demand, flush pin/big-pin animators,
                     // move unculled layer-5 pin renderers onto captureCam, snap big timer pins,
                     // and then enforce OverflowOnly small-pin hiding so flushing never re-enables them.
@@ -499,6 +519,13 @@ namespace ReplayGif
                             modifiedLocalZ,
                             ref loggedTimerPinDiag,
                             ref loggedSmallPinDiag);
+                    }
+
+                    // Flush world-space Canvas layouts/meshes (e.g. newly spawned MotorwayHandle badges)
+                    // before manual offscreen Camera.Render() on the same frame.
+                    if (hasHandleCanvases)
+                    {
+                        Canvas.ForceUpdateCanvases();
                     }
 
                     // Render offscreen frame.
@@ -601,13 +628,16 @@ namespace ReplayGif
                 }
 
                 // Restore any layer or Z overrides on pooled replay views before releasing replayGame.
+                int restoredLayers = 0;
                 foreach (KeyValuePair<GameObject, int> entry in modifiedLayers)
                 {
                     if (entry.Key != null)
                     {
                         entry.Key.layer = entry.Value;
+                        restoredLayers++;
                     }
                 }
+                result.RestoredLayerCount = restoredLayers;
                 modifiedLayers.Clear();
 
                 foreach (KeyValuePair<Transform, float> entry in modifiedLocalZ)
@@ -626,6 +656,17 @@ namespace ReplayGif
                     try
                     {
                         CleanDestinationPinsBeforeRelease(replayGame);
+
+                        // Vanilla UpgradeDatabaseModel.Reset() omits numChoicesMade = 0, while each
+                        // replayed SelectUpgradeCommand decrements numChoicesMade without GameUpgradeScreen
+                        // incrementing it first. Resetting it before releasing back to the ObjectPool
+                        // prevents subsequent live games from inheriting a negative numChoicesMade and
+                        // crashing in GameplayEventHandler.ShowUpgradeScreen().
+                        UpgradeDatabaseModel replayUpgrades = replayGame.Simulation?.GetModel<UpgradeDatabaseModel>();
+                        if (replayUpgrades != null)
+                        {
+                            replayUpgrades.numChoicesMade = 0;
+                        }
 
                         if (replayCityDef != null && DebugRenderSetManagerField?.GetValue(replayGame) is IDebugRenderSetManager debugRenderMgr)
                         {
@@ -728,10 +769,13 @@ namespace ReplayGif
             {
                 // Snap views to the pre-trail road positions and clear trails so cars never draw
                 // straight teleport streaks across buildings over the skipped time gap.
+                // Use _onFirstFrame = true for this snap tick so newly created TileViews that already
+                // have mothballed roads take TransitionStyle.Snap instead of dereferencing null _completeSignature.
                 ConfigureReplayViews(viewClient, options, activeTheme, resetTrails: true);
                 tickInterval.Delta = 0.01f;
                 tickInterval.UnsyncedDelta = 0.01f;
                 EnsureMotorwayGeometryReady(viewClient, tickInterval);
+                ViewClientOnFirstFrameField?.SetValue(viewClient, true);
                 viewClient.Tick(tickInterval, 0f);
                 ConfigureReplayViews(viewClient, options, activeTheme, resetTrails: false);
             }
@@ -879,6 +923,71 @@ namespace ReplayGif
                     ConfigureBoatTrail(boat, resetTrails: false);
                 }
             }
+        }
+
+        /// <summary>
+        /// Moves layer-5 (UI) motorway number badges (world-space Canvas on MotorwayHandle) and
+        /// white interaction circles (InteractionCircleView on TrafficLightView, RoundaboutView,
+        /// MotorwayView endpoints, and UnbuiltMotorwayView) onto DefaultLayerId for offscreen
+        /// captureCam rendering, recording original layers in modifiedLayers for restoration.
+        /// </summary>
+        private static bool EnsureUpgradeVisualsVisibleOnCaptureCamera(
+            ViewClient viewClient,
+            Camera captureCam,
+            Dictionary<GameObject, int> modifiedLayers)
+        {
+            if (viewClient == null || captureCam == null)
+            {
+                return false;
+            }
+
+            bool hasHandleCanvases = false;
+
+            foreach (MotorwayView mv in viewClient.GetViews<MotorwayView>())
+            {
+                if (mv == null)
+                {
+                    continue;
+                }
+
+                MoveUnculledRenderersToDefaultLayer(mv.gameObject, captureCam, modifiedLayers);
+                if (mv.handleView != null && mv.handleView.gameObject.activeInHierarchy)
+                {
+                    hasHandleCanvases = true;
+                }
+            }
+
+            foreach (UnbuiltMotorwayView umv in viewClient.GetViews<UnbuiltMotorwayView>())
+            {
+                if (umv == null)
+                {
+                    continue;
+                }
+
+                MoveUnculledRenderersToDefaultLayer(umv.gameObject, captureCam, modifiedLayers);
+                if (umv.gameObject.activeInHierarchy)
+                {
+                    hasHandleCanvases = true;
+                }
+            }
+
+            foreach (TrafficLightView tl in viewClient.GetViews<TrafficLightView>())
+            {
+                if (tl != null)
+                {
+                    MoveUnculledRenderersToDefaultLayer(tl.gameObject, captureCam, modifiedLayers);
+                }
+            }
+
+            foreach (RoundaboutView rb in viewClient.GetViews<RoundaboutView>())
+            {
+                if (rb != null)
+                {
+                    MoveUnculledRenderersToDefaultLayer(rb.gameObject, captureCam, modifiedLayers);
+                }
+            }
+
+            return hasHandleCanvases;
         }
 
         private static bool TryLogFirstVehicleTrailDiagnostics(ViewClient viewClient)
@@ -1447,6 +1556,8 @@ namespace ReplayGif
                 return;
             }
 
+            int camMask = captureCam.cullingMask;
+
             Renderer[] renderers = root.GetComponentsInChildren<Renderer>(true);
             for (int i = 0; i < renderers.Length; i++)
             {
@@ -1456,16 +1567,52 @@ namespace ReplayGif
                     continue;
                 }
 
-                int layer = r.gameObject.layer;
-                if ((captureCam.cullingMask & (1 << layer)) == 0)
-                {
-                    if (modifiedLayers != null && !modifiedLayers.ContainsKey(r.gameObject))
-                    {
-                        modifiedLayers[r.gameObject] = layer;
-                    }
+                MoveGameObjectIfCulled(r.gameObject, camMask, modifiedLayers);
+            }
 
-                    r.gameObject.layer = LayerConstants.DefaultLayerId;
+            // World-space Canvases (e.g. MotorwayHandle number shields) are culled by the Canvas
+            // GameObject's layer rather than a Renderer component.
+            Canvas[] canvases = root.GetComponentsInChildren<Canvas>(true);
+            for (int i = 0; i < canvases.Length; i++)
+            {
+                Canvas c = canvases[i];
+                if (c == null)
+                {
+                    continue;
                 }
+
+                MoveGameObjectIfCulled(c.gameObject, camMask, modifiedLayers);
+            }
+
+            CanvasRenderer[] canvasRenderers = root.GetComponentsInChildren<CanvasRenderer>(true);
+            for (int i = 0; i < canvasRenderers.Length; i++)
+            {
+                CanvasRenderer cr = canvasRenderers[i];
+                if (cr == null)
+                {
+                    continue;
+                }
+
+                MoveGameObjectIfCulled(cr.gameObject, camMask, modifiedLayers);
+            }
+        }
+
+        private static void MoveGameObjectIfCulled(GameObject go, int camMask, Dictionary<GameObject, int> modifiedLayers)
+        {
+            if (go == null)
+            {
+                return;
+            }
+
+            int layer = go.layer;
+            if ((camMask & (1 << layer)) == 0)
+            {
+                if (modifiedLayers != null && !modifiedLayers.ContainsKey(go))
+                {
+                    modifiedLayers[go] = layer;
+                }
+
+                go.layer = LayerConstants.DefaultLayerId;
             }
         }
 
