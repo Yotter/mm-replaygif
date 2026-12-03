@@ -41,6 +41,7 @@ namespace ReplayGif
         internal int RestoredLayerCount;
         internal string AppliedThemeName;
         internal bool HadActiveMotorwayHandles;
+        internal int SuppressedOvercrowdAlertCount;
 
         public void DestroyPreviewTextures()
         {
@@ -96,6 +97,7 @@ namespace ReplayGif
         internal static RunRecording PendingReplayRecording { get; private set; }
         internal static CityDefinition PendingReplayCityDefinition { get; private set; }
         internal static bool IsReplaying => ActiveReplayGame != null || RunRecorder.IsCreatingReplayGame;
+        internal static int SuppressedOvercrowdAlertsDuringRender { get; set; }
 
         private const int MaxPreviewFrames = 140;
         private const int MaxPreviewDimension = 540;
@@ -156,6 +158,7 @@ namespace ReplayGif
             bool loggedTrailDiag = false;
             bool loggedTimerPinDiag = false;
             bool loggedSmallPinDiag = false;
+            SuppressedOvercrowdAlertsDuringRender = 0;
 
             try
             {
@@ -563,6 +566,7 @@ namespace ReplayGif
                 yield return null;
 
                 result.EncodedBytes = encoder.Finish();
+                result.SuppressedOvercrowdAlertCount = SuppressedOvercrowdAlertsDuringRender;
                 result.Succeeded = result.EncodedBytes != null && result.EncodedBytes.Length > 0;
                 if (!result.Succeeded)
                 {
@@ -1372,19 +1376,16 @@ namespace ReplayGif
                         tpTransform.localPosition = tpLocal;
                     }
 
-                    // Belt-and-suspenders: once BigPinAppear has settled into BigPinIdle, make sure
-                    // OutsideFlash (Sprites/Default, ord=6) never lingers at non-zero alpha.
+                    // Always keep TimerPinView's OutsideFlash (Sprites/Default, ord=6) transparent during
+                    // replay so sped-up timelapses never flash white when big overflow pins appear.
                     Renderer[] timerRenderers = timerPin.GetComponentsInChildren<Renderer>(true);
-                    if (mainAnim == null || !mainAnim.enabled)
+                    for (int i = 0; i < timerRenderers.Length; i++)
                     {
-                        for (int i = 0; i < timerRenderers.Length; i++)
+                        if (timerRenderers[i] is SpriteRenderer flashSr && flashSr.gameObject.name == "OutsideFlash" && flashSr.color.a > 0.001f)
                         {
-                            if (timerRenderers[i] is SpriteRenderer flashSr && flashSr.gameObject.name == "OutsideFlash" && flashSr.color.a > 0.001f)
-                            {
-                                Color fc = flashSr.color;
-                                fc.a = 0f;
-                                flashSr.color = fc;
-                            }
+                            Color fc = flashSr.color;
+                            fc.a = 0f;
+                            flashSr.color = fc;
                         }
                     }
 
@@ -1875,6 +1876,41 @@ namespace ReplayGif
         private static bool Prefix(Game __instance)
         {
             return !ReferenceEquals(__instance, ReplayEngine.ActiveReplayGame);
+        }
+    }
+
+    /// <summary>
+    /// Disables overcrowded-destination pulse ripples (both repeating AlertView discs and
+    /// IndicatorEchoView rings) during timelapse GIF replays across all pip modes, since
+    /// expanding alerts flash disruptively when played back at 25x-200x speed.
+    /// </summary>
+    [HarmonyPatch(typeof(DestinationView), nameof(DestinationView.CreateImminentFailAlert))]
+    internal static class DestinationImminentFailAlertReplaySuppressPatch
+    {
+        private static bool Prefix()
+        {
+            if (ReplayEngine.IsReplaying)
+            {
+                ReplayEngine.SuppressedOvercrowdAlertsDuringRender++;
+                return false;
+            }
+
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(DestinationView), nameof(DestinationView.CreateBigPinAlert))]
+    internal static class DestinationBigPinAlertReplaySuppressPatch
+    {
+        private static bool Prefix()
+        {
+            if (ReplayEngine.IsReplaying)
+            {
+                ReplayEngine.SuppressedOvercrowdAlertsDuringRender++;
+                return false;
+            }
+
+            return true;
         }
     }
 }

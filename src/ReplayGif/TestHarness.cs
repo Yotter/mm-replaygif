@@ -1402,6 +1402,7 @@ namespace ReplayGif
                     else
                     {
                         InspectingReplayEncoder encNone = null, encOverflow = null, encAll = null;
+                        int suppressedOverflowAlerts = 0, suppressedAllAlerts = 0;
                         string renderErr = null;
                         var modes = new[] { ReplayPipMode.None, ReplayPipMode.OverflowOnly, ReplayPipMode.All };
                         GameObject cachedPrefab = null;
@@ -1438,8 +1439,16 @@ namespace ReplayGif
                                 res.DestroyPreviewTextures();
 
                                 if (i == 0) encNone = insp;
-                                else if (i == 1) encOverflow = insp;
-                                else encAll = insp;
+                                else if (i == 1)
+                                {
+                                    encOverflow = insp;
+                                    suppressedOverflowAlerts = res.SuppressedOvercrowdAlertCount;
+                                }
+                                else
+                                {
+                                    encAll = insp;
+                                    suppressedAllAlerts = res.SuppressedOvercrowdAlertCount;
+                                }
                             }
                         }
 
@@ -1465,9 +1474,13 @@ namespace ReplayGif
                             {
                                 report.Fail($"PipMode.All pixels were identical to PipMode.OverflowOnly (diff={diffAllVsOverflow}) — small pins not differentiated!");
                             }
+                            else if (suppressedOverflowAlerts <= 0 || suppressedAllAlerts <= 0)
+                            {
+                                report.Fail($"Expected overcrowded-destination pulse alerts to be suppressed in OverflowOnly ({suppressedOverflowAlerts}) and All ({suppressedAllAlerts}).");
+                            }
                             else
                             {
-                                report.Pass($"Verified distinct pixel output: All-vs-None={diffAllVsNone}px, Overflow-vs-None={diffOverflowVsNone}px, All-vs-Overflow={diffAllVsOverflow}px.");
+                                report.Pass($"Verified distinct pixel output (All-vs-None={diffAllVsNone}px, Overflow-vs-None={diffOverflowVsNone}px, All-vs-Overflow={diffAllVsOverflow}px) & suppressed overcrowd pulses (Overflow={suppressedOverflowAlerts}, All={suppressedAllAlerts}).");
                             }
                         }
                     }

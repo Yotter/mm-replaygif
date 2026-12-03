@@ -19,7 +19,7 @@ Opening the Replay GIF button on the Game Over screen launches an interactive ed
 | Control | Options | Description |
 | --- | --- | --- |
 | **Speed** | `25x`, `75x` *(default)*, `200x` | Timelapse playback speed relative to 1× in-game time. Player pauses during the run are ignored. The estimated output duration is shown next to the section header. |
-| **Pips** | `None` *(default)*, `Overflow`, `All` | Controls destination pin visibility:<br>• **None:** Clean map with all demand pins, pickup pins, and alert ripples hidden.<br>• **Overflow:** Shows only the large circular overflow timer pin (and alert ripple) when a destination is overcrowding.<br>• **All:** Shows small demand pins, large circular overflow timer pins, and vehicle pickup pins. |
+| **Pips** | `None` *(default)*, `Overflow`, `All` | Controls destination pin visibility:<br>• **None:** Clean map with all demand pins, pickup pins, and alert ripples hidden.<br>• **Overflow:** Shows only the large circular overflow timer pin when a destination is overcrowding (overcrowding pulse ripples are disabled across all modes so sped-up GIFs stay clean).<br>• **All:** Shows small demand pins, large circular overflow timer pins, and vehicle pickup pins. |
 | **Theme** | `Light`, `Dark`, `Standard` | Switches the rendered map palette between the city's **Light** (`Colorful`), **Dark** (`Dark`), and **Standard** (`Maps`) themes. If Colorblind mode is enabled in your game settings, your Colorblind building palette is automatically preserved across all three choices. Your original game theme is always restored when closing the editor. |
 
 **Additional Controls**
