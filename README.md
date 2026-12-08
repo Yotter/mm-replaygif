@@ -333,3 +333,7 @@ public static class ModDebugFlags
 ReplayGif is an unofficial, fan-made third-party modification and is **not affiliated with, endorsed by, or supported by Dinosaur Polo Club**. **Mini Motorways** and all related trademarks, assets, and game code are the property of Dinosaur Polo Club.
 
 This repository contains only original mod source code. No proprietary Dinosaur Polo Club code, decompiled game source, or game assets are included or distributed here; a legitimate copy of Mini Motorways is required to build and use this mod.
+
+## AI Disclosure
+
+The code in this repository was mostly created using generative AI, specifically Google Antigravity with model: Neon, effort Level: Extra High. This does not absolve me, the author of the repository, of any implied responsibilities. If this repository contains proprietary or dangerous code, please create a GitHub issue or contact me directly at: yotteryt@gmail.com. Please create a Github issue if there are any less-serious issues, like missing troubleshooting steps, etc.
