@@ -5,7 +5,7 @@
 It records your run using deterministic command-log replay (ignoring player pauses, with a 500 MB emergency memory cap), adds a **Replay GIF** button directly above the Game Over screen's Photo Mode button, and opens a native Photo-Mode-style Replay GIF screen. Rendered timelapses capture your run with curved vehicle/train/ferry motion-blur trails and auto-save to the game's standard `Pictures/Mini Motorways/` folder.
 
 <p align="center">
-  <img src="https://media2.giphy.com/media/v1.Y2lkPTc5MGI3NjExMXZzdHpmY2NjMWYxeWNuN2Fhc3R5cHZxZjcweW5xNW1rNm1sYXYwYSZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9Zw/khaH74K9vH8NXQxYrA/giphy.gif" alt="Example Los Angeles 113-day timelapse GIF exported with ReplayGif" width="720" />
+  <img src="https://github.com/user-attachments/assets/409c4b1d-48f7-4d07-ae4b-bef4aa50d0af" alt="Example Los Angeles 113-day timelapse GIF exported with ReplayGif" width="720" />
   <br />
   <em>Example exported 200× timelapse GIF (Los Angeles, 3,274 commuters over 113 days) with Photo Mode text overlay.</em>
 </p>
