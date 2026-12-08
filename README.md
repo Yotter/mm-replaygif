@@ -2,7 +2,7 @@
 
 **ReplayGif** is a BepInEx mod for **Mini Motorways** that lets you export a timelapse GIF of your entire run directly from the Game Over screen with zero impact on gameplay, save files, or stats.
 
-It records your run using deterministic command-log replay (ignoring player pauses, with a 500 MB emergency memory cap), adds a **Replay GIF** button directly above the Game Over screen's Photo Mode button, and opens a minimalist editor styled in Mini Motorways' design language. Rendered timelapses capture your run with curved vehicle/train/ferry motion-blur trails and save to the game's standard `Pictures/Mini Motorways/` folder.
+It records your run using deterministic command-log replay (ignoring player pauses, with a 500 MB emergency memory cap), adds a **Replay GIF** button directly above the Game Over screen's Photo Mode button, and opens a native Photo-Mode-style Replay GIF screen. Rendered timelapses capture your run with curved vehicle/train/ferry motion-blur trails and auto-save to the game's standard `Pictures/Mini Motorways/` folder.
 
 ---
 
@@ -212,18 +212,16 @@ Mini Motorways ships a **stripped** `Mini Motorways_Data\Managed\mscorlib.dll` t
 
 ## GIF Editor Options
 
-Opening the Replay GIF button on the Game Over screen launches an interactive editor with a live looping preview over a blurred view of your finished city. Changing any option automatically re-renders the preview.
+Pressing the **Replay GIF** button on the Game Over screen plays the native Photo Mode transition (fading out the Game Over overlay and bringing your finished city cleanly into view, unblurred and straight-on) and opens a Photo-Mode-style Replay GIF interface with no decorative frame.
 
-| Control | Options | Description |
-| --- | --- | --- |
-| **Speed** | `25x`, `75x` *(default)*, `200x` | Timelapse playback speed relative to 1× in-game time. Player pauses during the run are ignored. The estimated output duration is shown next to the section header. |
-| **Pips** | `None` *(default)*, `Overflow`, `All` | Controls destination pin visibility:<br>• **None:** Clean map with all demand pins, pickup pins, and alert ripples hidden.<br>• **Overflow:** Shows only the large circular overflow timer pin when a destination is overcrowding (overcrowding pulse ripples are disabled across all modes so sped-up GIFs stay clean).<br>• **All:** Shows small demand pins, large circular overflow timer pins, and vehicle pickup pins. |
-| **Theme** | `Light`, `Dark`, `Standard` | Switches the rendered map palette between the city's **Light** (`Colorful`), **Dark** (`Dark`), and **Standard** (`Maps`) themes. If Colorblind mode is enabled in your game settings, your Colorblind building palette is automatically preserved across all three choices. Your original game theme is always restored when closing the editor. |
+| Control | Description |
+| --- | --- |
+| **Pins Toggle** *(left toolbar)* | Exact Photo Mode pin toggle. Turns destination pins **on** or **off** in both the live view and the exported timelapse GIF (overcrowding pulse ripples are always disabled so sped-up GIFs stay clean). |
+| **Text Overlay** *(left toolbar)* | Exact Photo Mode text overlay cycle (**None**, **City Name**, **City Name + Week/Milestone**, or **City Name + Score**, plus the mode/challenge overlay toggle in Endless/Expert/Creative/Challenge runs). Whatever text overlay you select is composited directly onto the exported GIF. |
+| **Create GIF Button** *(right side)* | Styled identically to Photo Mode's shutter button using the native GIF icon. Pressing it plays your full simulated city live in the background (starting zoomed in and pulling back naturally over time) while displaying Mini Motorways' native loading animation on the button. When finished, the GIF is automatically saved to `Pictures/Mini Motorways/` using Mini Motorways' native save pipeline (`ISoftwareCapabilities.SaveGif`) and confirmed with the game's standard GIF-saved popup. |
+| **Back Button** *(top-left)* | Native Photo Mode Back icon button. Cancels any in-progress GIF generation cleanly and plays Photo Mode's return-to-Game-Over animation. |
 
-**Additional Controls**
-- **Preview Card:** Click the preview to pause or resume playback.
-- **Save GIF / Cancel:** Exports the rendered GIF to `Pictures/Mini Motorways/` using Mini Motorways' native save pipeline (`ISoftwareCapabilities.SaveGif`). While rendering is in progress, the button switches to **Cancel**.
-- **Back (`Esc`):** Closes the editor and cleanly restores the Game Over screen, camera framing, and original theme.
+*(The in-game UI renders at `200x` timelapse speed in your active game theme and colorblind palette. Custom `--speed`, `--pips`, and `--theme` overrides remain available in the developer CLI via `.\replaygif.ps1 render`.)*
 
 ---
 

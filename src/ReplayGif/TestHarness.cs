@@ -17,6 +17,7 @@ using Motorways.Models;
 using Motorways.Themes;
 using Motorways.UI;
 using Motorways.Views;
+using Popups;
 using Screens;
 using Server;
 using Clock = Server.Clock;
@@ -883,6 +884,27 @@ namespace ReplayGif
                 // Wait a tiny beat so FloatingElement finishes sliding in cleanly.
                 for (int i = 0; i < 10; i++) yield return null;
                 ReplayGifEditorUI.Open(gameOverScreen, appScope, recording);
+
+                var editorSw = Stopwatch.StartNew();
+                while (editorSw.Elapsed.TotalSeconds < 10.0)
+                {
+                    if (ReplayGifEditorUI.ActiveInstance != null &&
+                        ReplayGifEditorUI.ActiveInstance.IsAttached &&
+                        !screenStack.AreAnyScreensTransitioning)
+                    {
+                        break;
+                    }
+
+                    yield return null;
+                }
+
+                // Allow toolbar FloatingElements to slide in cleanly.
+                float settle = 0f;
+                while (settle < 0.4f)
+                {
+                    settle += Time.unscaledDeltaTime;
+                    yield return null;
+                }
             }
 
             onDone(true, null);
@@ -1881,36 +1903,103 @@ namespace ReplayGif
                                 }
                                 else
                                 {
-                                    // Wait for initial preview render to complete.
-                                    var renderSw = Stopwatch.StartNew();
-                                    while (editor != null && editor.TestIsRendering && renderSw.Elapsed.TotalSeconds < 60.0)
+                                    editor.TestSkipDiskSave = true;
+                                    editor.TestOverrideMaxDim = 480;
+
+                                    // Wait for native PhotoScreen transition-in + toolbar slide-in to complete.
+                                    var uiSw = Stopwatch.StartNew();
+                                    while (uiSw.Elapsed.TotalSeconds < 12.0)
+                                    {
+                                        if (editor.IsAttached && !screenStack.AreAnyScreensTransitioning)
+                                        {
+                                            break;
+                                        }
+
+                                        yield return null;
+                                    }
+
+                                    // Give FloatingElements and FadeFrames time to settle.
+                                    float settleT = 0f;
+                                    while (settleT < 0.65f)
+                                    {
+                                        settleT += Time.unscaledDeltaTime;
+                                        yield return null;
+                                    }
+
+                                    // Wait until EndOfFrame so CanvasScaler + VerticalLayoutGroup have
+                                    // finalized the rendered screen layout before asserting centering.
+                                    yield return new WaitForEndOfFrame();
+
+                                    PhotoScreen photoScreen = editor.AttachedPhotoScreen;
+                                    string layoutErr = VerifyReplayPhotoModeLayout(photoScreen, screenStack);
+
+                                    // Exercise Photo Mode options: toggle Pins OFF and set Text Overlay = City + Score (3).
+                                    editor.TestTogglePins(false);
+                                    yield return null;
+                                    editor.TestSetTitleOption(3);
+                                    yield return null;
+                                    yield return null;
+
+                                    // Click the right-side GIF action button to generate + auto-save (skipping real disk write).
+                                    editor.TestClickCreateGif();
+                                    yield return null;
+
+                                    bool enteredGenerating = editor.IsGenerating;
+                                    bool spinnerActive = VerifyLoadingSpinnerActive(photoScreen);
+
+                                    uiSw.Restart();
+                                    while (editor != null && editor.IsGenerating && uiSw.Elapsed.TotalSeconds < 60.0)
                                     {
                                         yield return null;
                                     }
 
-                                    // Exercise real pill buttons: Speed -> 200x, Pips -> All, Theme -> Dark.
-                                    editor.TestTriggerSpeed(ReplaySpeedPreset.Fast200x);
                                     yield return null;
-                                    editor.TestTriggerPips(ReplayPipMode.All);
-                                    yield return null;
-                                    editor.TestTriggerTheme(ReplayThemeChoice.Dark);
                                     yield return null;
 
-                                    renderSw.Restart();
-                                    while (editor != null && editor.TestIsRendering && renderSw.Elapsed.TotalSeconds < 60.0)
-                                    {
-                                        yield return null;
-                                    }
-
-                                    ReplayRenderResult uiResult = editor.TestCurrentResult;
+                                    ReplayRenderResult uiResult = editor != null ? editor.LastRenderResult : null;
+                                    GifBinaryInfo uiGifInfo = uiResult?.EncodedBytes != null
+                                        ? InspectGifBytes(uiResult.EncodedBytes)
+                                        : default;
                                     bool uiRenderOk = uiResult != null && uiResult.Succeeded &&
                                                       uiResult.EncodedBytes != null && uiResult.EncodedBytes.Length > 0 &&
-                                                      uiResult.PreviewFrames.Count > 0;
+                                                      uiResult.EncodedFrameCount > 0 &&
+                                                      uiGifInfo.ValidHeader &&
+                                                      uiGifInfo.FrameCount == uiResult.EncodedFrameCount;
 
-                                    // Close via Back button!
-                                    editor.TestTriggerClose();
-                                    renderSw.Restart();
-                                    while (ReplayGifEditorUI.ActiveInstance != null && renderSw.Elapsed.TotalSeconds < 10.0)
+                                    PopupStack popupStack = appScope.Get<PopupStack>();
+                                    bool popupShown = editor != null &&
+                                                      editor.LastSaveTriggeredPopup &&
+                                                      popupStack != null &&
+                                                      popupStack.HasActivePopups &&
+                                                      popupStack.GetTopPopup() is ChallengeInfoPopup;
+
+                                    // Dismiss the vanilla save confirmation popup cleanly.
+                                    if (popupStack != null && popupStack.HasActivePopups)
+                                    {
+                                        popupStack.PopPopup(true);
+                                        uiSw.Restart();
+                                        while (popupStack.HasActivePopups && uiSw.Elapsed.TotalSeconds < 5.0)
+                                        {
+                                            yield return null;
+                                        }
+                                        yield return null;
+                                    }
+
+                                    // Close via native Photo Mode Back button and verify return animation completes cleanly.
+                                    editor?.TestClickBack();
+                                    uiSw.Restart();
+                                    while ((ReplayGifEditorUI.ActiveInstance != null || screenStack.AreAnyScreensTransitioning) &&
+                                           uiSw.Elapsed.TotalSeconds < 12.0)
+                                    {
+                                        yield return null;
+                                    }
+
+                                    // Wait for GameOverScreen.FireAllAnimations() to finish re-enabling CanvasGroup interaction
+                                    // (exact same return animation as vanilla Photo Mode).
+                                    DelegateCanvasGroup gosDelegateCg = GameOverCanvasGroupField?.GetValue(gos) as DelegateCanvasGroup;
+                                    CanvasGroup gosCg = gosDelegateCg != null ? gosDelegateCg.CanvasGroup : null;
+                                    uiSw.Restart();
+                                    while (gosCg != null && (!gosCg.interactable || !gosCg.blocksRaycasts) && uiSw.Elapsed.TotalSeconds < 10.0)
                                     {
                                         yield return null;
                                     }
@@ -1927,10 +2016,10 @@ namespace ReplayGif
                                         1f);
                                     float rotDelta = (float)(2.0 * Math.Acos(qDot) * (180.0 / Math.PI));
                                     float orthoDelta = Mathf.Abs(camOrthoBefore - gameCamera.OrthographicSize);
-                                    DelegateCanvasGroup gosDelegateCg = GameOverCanvasGroupField?.GetValue(gos) as DelegateCanvasGroup;
-                                    CanvasGroup gosCg = gosDelegateCg != null ? gosDelegateCg.CanvasGroup : null;
-                                    bool leakedCam = GameObject.Find("ReplayGifCaptureCamera") != null;
+                                    bool leakedCam = GameObject.Find("ReplayGifCaptureCamera") != null ||
+                                                     GameObject.Find("ReplayGifOverlayCamera") != null;
                                     bool scoreFormatted = !string.IsNullOrEmpty(lineTwo) && !lineTwo.Contains("{Num}") && !lineTwo.Contains("{Day}");
+                                    string vanillaRestoreErr = VerifyPhotoScreenRestoredToVanilla(photoScreen);
 
                                     if (!scoreFormatted)
                                     {
@@ -1944,9 +2033,21 @@ namespace ReplayGif
                                     {
                                         report.Fail("Replay button did not use movie/GIF sprite from PauseScreen._movieButton.");
                                     }
+                                    else if (layoutErr != null)
+                                    {
+                                        report.Fail($"Replay Photo-Mode UI layout check failed: {layoutErr}");
+                                    }
+                                    else if (!enteredGenerating || !spinnerActive)
+                                    {
+                                        report.Fail($"Action button did not enter loading state (generating={enteredGenerating}, spinnerActive={spinnerActive}).");
+                                    }
                                     else if (!uiRenderOk)
                                     {
-                                        report.Fail($"Editor UI option-toggle re-render failed: {uiResult?.ErrorMessage ?? "null result"}.");
+                                        report.Fail($"Replay Photo-Mode GIF generation failed: {uiResult?.ErrorMessage ?? "null result"}.");
+                                    }
+                                    else if (!popupShown)
+                                    {
+                                        report.Fail("Vanilla ChallengeInfoPopup confirmation did not appear after GIF generation.");
                                     }
                                     else if (ReplayGifEditorUI.ActiveInstance != null)
                                     {
@@ -1962,11 +2063,15 @@ namespace ReplayGif
                                     }
                                     else if (leakedCam)
                                     {
-                                        report.Fail("ReplayGifCaptureCamera GameObject was leaked after closing editor.");
+                                        report.Fail("ReplayGifCaptureCamera or ReplayGifOverlayCamera GameObject was leaked after closing editor.");
+                                    }
+                                    else if (vanillaRestoreErr != null)
+                                    {
+                                        report.Fail($"Vanilla PhotoScreen restoration check failed: {vanillaRestoreErr}");
                                     }
                                     else
                                     {
-                                        report.Pass($"GameOver score='{lineTwo.Replace('\n', ' ')}', Replay button above Photo ({replayY:F1}>{photoY:F1}, GIF sprite OK), UI toggles rendered {uiResult.EncodedFrameCount}f, camera restored (rotDelta={rotDelta:F4}deg).");
+                                        report.Pass($"GameOver score='{lineTwo.Replace('\n', ' ')}', Replay button above Photo ({replayY:F1}>{photoY:F1}), Photo-Mode 2-option centered layout & GIF spinner OK, rendered {uiResult.EncodedFrameCount}f w/ text overlay, ChallengeInfoPopup OK, camera & vanilla PhotoScreen restored (rotDelta={rotDelta:F4}deg).");
                                     }
                                 }
                             }
@@ -2277,6 +2382,133 @@ namespace ReplayGif
             }
 
             return false;
+        }
+
+        private static string VerifyReplayPhotoModeLayout(PhotoScreen photoScreen, ScreenStack screenStack)
+        {
+            if (photoScreen == null)
+            {
+                return "AttachedPhotoScreen was null.";
+            }
+
+            GameObject pinAnchor = AccessTools.Field(typeof(OverlayBaseScreen), "_pinButtonAnchor")?.GetValue(photoScreen) as GameObject;
+            GameObject titleAnchor = AccessTools.Field(typeof(OverlayBaseScreen), "_titleButtonAnchor")?.GetValue(photoScreen) as GameObject;
+            GameObject frameAnchor = AccessTools.Field(typeof(OverlayBaseScreen), "_frameButtonAnchor")?.GetValue(photoScreen) as GameObject;
+            SymbolOptionButton frameOpt = AccessTools.Field(typeof(OverlayBaseScreen), "_frameOptionButton")?.GetValue(photoScreen) as SymbolOptionButton;
+            CanvasGroup frameGroup = AccessTools.Field(typeof(OverlayBaseScreen), "_frameCanvasGroup")?.GetValue(photoScreen) as CanvasGroup;
+            TouchButton actionBtn = AccessTools.Field(typeof(OverlayBaseScreen), "_takePhotoButton")?.GetValue(photoScreen) as TouchButton;
+
+            if (pinAnchor == null || !pinAnchor.activeInHierarchy)
+            {
+                return "PinButtonAnchor is not active.";
+            }
+
+            if (titleAnchor == null || !titleAnchor.activeInHierarchy)
+            {
+                return "TitleButtonAnchor is not active.";
+            }
+
+            if (frameAnchor != null && frameAnchor.activeSelf)
+            {
+                return "FrameButtonAnchor should be inactive in Replay GIF mode.";
+            }
+
+            if (frameOpt != null && frameOpt.gameObject.activeSelf)
+            {
+                return "FrameCycleButton should be inactive in Replay GIF mode.";
+            }
+
+            if (frameGroup != null)
+            {
+                for (int i = 0; i < frameGroup.transform.childCount; i++)
+                {
+                    Transform child = frameGroup.transform.GetChild(i);
+                    if (child != null && child.gameObject.activeSelf)
+                    {
+                        return $"Decorative frame child '{child.name}' should not be active in Replay GIF mode.";
+                    }
+                }
+            }
+
+            // Verify the 2 remaining toolbar options are vertically centered around their parent layout center.
+            if (pinAnchor.transform is RectTransform pinRect &&
+                titleAnchor.transform is RectTransform titleRect &&
+                pinAnchor.transform.parent is RectTransform layoutRect)
+            {
+                float parentCenterY = layoutRect.TransformPoint(layoutRect.rect.center).y;
+                float midpointY = (pinRect.position.y + titleRect.position.y) * 0.5f;
+                float offsetY = Mathf.Abs(midpointY - parentCenterY);
+                if (offsetY > 0.5f)
+                {
+                    return $"2 toolbar options are not vertically centered (midpointY={midpointY:F2}, parentCenterY={parentCenterY:F2}, offset={offsetY:F2}).";
+                }
+            }
+
+            if (actionBtn == null)
+            {
+                return "PhotomodeCameraButton (_takePhotoButton) is null.";
+            }
+
+            Transform symT = actionBtn.transform.Find("Symbol");
+            Image symImg = symT != null ? symT.GetComponent<Image>() : null;
+            Sprite expectedGifSprite = GameOverReplayButtonManager.ResolveMovieIconSprite(screenStack);
+            if (symImg == null || symImg.sprite == null)
+            {
+                return "Right-side action button Symbol image or sprite is null.";
+            }
+
+            if (expectedGifSprite != null && symImg.sprite != expectedGifSprite)
+            {
+                return $"Right-side action button Symbol sprite was '{symImg.sprite.name}', expected '{expectedGifSprite.name}'.";
+            }
+
+            return null;
+        }
+
+        private static bool VerifyLoadingSpinnerActive(PhotoScreen photoScreen)
+        {
+            if (photoScreen == null) return false;
+            TouchButton actionBtn = AccessTools.Field(typeof(OverlayBaseScreen), "_takePhotoButton")?.GetValue(photoScreen) as TouchButton;
+            if (actionBtn == null) return false;
+
+            Transform spinnerT = actionBtn.transform.Find("ReplayGifLoadingSpinner");
+            if (spinnerT == null || !spinnerT.gameObject.activeInHierarchy) return false;
+
+            Animator anim = spinnerT.GetComponent<Animator>();
+            Image img = spinnerT.GetComponent<Image>();
+            return anim != null && anim.GetBool(Animator.StringToHash("Loading")) && img != null && img.sprite != null;
+        }
+
+        private static string VerifyPhotoScreenRestoredToVanilla(PhotoScreen photoScreen)
+        {
+            if (photoScreen == null)
+            {
+                return null;
+            }
+
+            TouchButton actionBtn = AccessTools.Field(typeof(OverlayBaseScreen), "_takePhotoButton")?.GetValue(photoScreen) as TouchButton;
+            if (actionBtn != null)
+            {
+                Transform symT = actionBtn.transform.Find("Symbol");
+                Image symImg = symT != null ? symT.GetComponent<Image>() : null;
+                if (symImg == null || symImg.sprite == null || symImg.sprite.name.IndexOf("Camera", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    return $"PhotoScreen Symbol sprite was not restored to camera icon (got '{symImg?.sprite?.name ?? "null"}').";
+                }
+
+                if (actionBtn.transform.Find("ReplayGifLoadingSpinner") != null)
+                {
+                    return "ReplayGifLoadingSpinner was not cleaned up on PhotoScreen exit.";
+                }
+            }
+
+            SymbolOptionButton frameOpt = AccessTools.Field(typeof(OverlayBaseScreen), "_frameOptionButton")?.GetValue(photoScreen) as SymbolOptionButton;
+            if (frameOpt != null && !frameOpt.gameObject.activeSelf)
+            {
+                return "FrameCycleButton was not restored active for vanilla Photo Mode.";
+            }
+
+            return null;
         }
 
         private static void CheckAllStaticFieldsNonNull(Type type, List<string> missing)

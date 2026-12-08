@@ -113,7 +113,11 @@ namespace ReplayGif
             Action<GameObject> onCityPrefabLoaded,
             Func<bool> isCancelled,
             Action<float, string, Texture2D> onProgress,
-            Action<ReplayRenderResult> onComplete)
+            Action<ReplayRenderResult> onComplete,
+            bool syncLiveCamera = false,
+            bool capturePreviewFrames = true,
+            Func<int, int, int, Texture> createOverlayTexture = null,
+            Material overlayBlitMaterial = null)
         {
             var result = new ReplayRenderResult
             {
@@ -142,6 +146,7 @@ namespace ReplayGif
             Dictionary<Transform, float> modifiedLocalZ = new Dictionary<Transform, float>();
             GameObject captureCamObj = null;
             RenderTexture captureRT = null;
+            Texture overlayTex = null;
             Texture2D captureTex = null;
 
             // Snapshot GameCamera full transform & settings so GameOverScreen's world-space canvas
@@ -171,32 +176,10 @@ namespace ReplayGif
                     yield break;
                 }
 
-                // 1. Suspend & hide the active finished game so only the replay city renders.
-                if (baseGameScreen != null)
-                {
-                    baseGameScreen.SetGameSuspended(true);
-                    suspendedBaseGame = true;
-                }
-
-                if (activeGame != null)
-                {
-                    activeGame.StopAudio();
-                }
-
-                if (activeViewClient != null)
-                {
-                    activeViewClient.SetAllGameObjectsEnabled(false);
-                }
-
-                if (activeCityDef != null && activeCityDef.gameObject.activeSelf)
-                {
-                    activeCityDef.gameObject.SetActive(false);
-                    hidActiveCity = true;
-                }
-
-                // 2. Load the map prefab asynchronously via AssetBundleUtility.LoadPrefabAsync (matching GameStarter),
-                // which immediately calls AssetBundle.Unload(false) after loading so future runs on the same map
-                // never hit "AssetBundle can't be loaded because another AssetBundle with the same files is already loaded".
+                // 1. Load the map prefab FIRST (while the active city remains visible so there is
+                // zero black flash during async asset loading). AssetBundleUtility.LoadPrefabAsync
+                // immediately calls AssetBundle.Unload(false) after loading so future runs on the
+                // same map never collide on duplicate AssetBundles.
                 MapDefinition mapDef = recording.MapDefinition;
                 GameObject cityPrefab = cachedCityPrefab;
                 if (cityPrefab == null)
@@ -233,6 +216,29 @@ namespace ReplayGif
                 {
                     result.ErrorMessage = $"Could not load map prefab '{mapDef.mapPrefabName}'.";
                     yield break;
+                }
+
+                // 2. Suspend & hide the active finished game now that the replay prefab is ready.
+                if (baseGameScreen != null)
+                {
+                    baseGameScreen.SetGameSuspended(true);
+                    suspendedBaseGame = true;
+                }
+
+                if (activeGame != null)
+                {
+                    activeGame.StopAudio();
+                }
+
+                if (activeViewClient != null)
+                {
+                    activeViewClient.SetAllGameObjectsEnabled(false);
+                }
+
+                if (activeCityDef != null && activeCityDef.gameObject.activeSelf)
+                {
+                    activeCityDef.gameObject.SetActive(false);
+                    hidActiveCity = true;
                 }
 
                 GameObject cityObj = UnityEngine.Object.Instantiate(cityPrefab);
@@ -333,8 +339,12 @@ namespace ReplayGif
                     themeDatabase.materialCollection?.SetWorldGridThickness(0f);
                 }
 
-                // Force apply current theme to city static visuals as well.
-                Theme activeTheme = themeController?.GetCurrentTheme();
+                // Force apply current theme to city static visuals as well (falling back to the live
+                // themeDatabase.TargetTheme when themeController is null so Photo-Mode UI inherits
+                // the player's active Light/Dark/Standard/Colorblind palette seamlessly).
+                Theme activeTheme = themeController != null
+                    ? themeController.GetCurrentTheme()
+                    : (themeDatabase != null ? themeDatabase.TargetTheme : null);
                 result.AppliedThemeName = activeTheme != null ? activeTheme.name : string.Empty;
                 if (activeTheme != null)
                 {
@@ -400,6 +410,30 @@ namespace ReplayGif
                 captureCam.targetTexture = captureRT;
                 captureCam.transform.rotation = Quaternion.identity;
                 ApplyPlayableAreaCameraFraming(captureCam, replayCity, clockModel.ExpansionTime, finalPlayableHeightTiles, targetAspect);
+
+                if (createOverlayTexture != null)
+                {
+                    try
+                    {
+                        overlayTex = createOverlayTexture(outWidth, outHeight, captureRT.antiAliasing);
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log?.LogWarning($"Failed to capture Photo Mode text overlay texture: {ex.Message}");
+                        overlayTex = null;
+                    }
+                }
+
+                if (syncLiveCamera && gameCamera != null && gameCamera.DefaultCamera != null)
+                {
+                    ApplyPlayableAreaCameraFraming(
+                        gameCamera.DefaultCamera,
+                        replayCity,
+                        clockModel.ExpansionTime,
+                        finalPlayableHeightTiles,
+                        gameCamera.DefaultCamera.aspect);
+                    gameCamera.transform.rotation = Quaternion.identity;
+                }
 
                 if (gameCamera != null)
                 {
@@ -537,8 +571,31 @@ namespace ReplayGif
                         finalPlayableHeightTiles,
                         targetAspect);
 
-                    // Render offscreen frame.
+                    if (syncLiveCamera && gameCamera != null && gameCamera.DefaultCamera != null)
+                    {
+                        ApplyPlayableAreaCameraFraming(
+                            gameCamera.DefaultCamera,
+                            replayCity,
+                            clockModel.ExpansionTime,
+                            finalPlayableHeightTiles,
+                            gameCamera.DefaultCamera.aspect);
+                        gameCamera.transform.rotation = Quaternion.identity;
+                    }
+
+                    // Render offscreen frame and composite optional Photo Mode text overlay cleanly.
                     captureCam.Render();
+                    if (overlayTex != null)
+                    {
+                        if (overlayBlitMaterial != null)
+                        {
+                            Graphics.Blit(overlayTex, captureRT, overlayBlitMaterial);
+                        }
+                        else
+                        {
+                            Graphics.Blit(overlayTex, captureRT);
+                        }
+                    }
+
                     RenderTexture previousActive = RenderTexture.active;
                     RenderTexture.active = captureRT;
                     captureTex.ReadPixels(new Rect(0f, 0f, outWidth, outHeight), 0, 0);
@@ -549,7 +606,7 @@ namespace ReplayGif
                     result.EncodedFrameCount++;
 
                     Texture2D previewCopy = null;
-                    if (frameIndex % previewStride == 0 || frameIndex == totalFrames - 1)
+                    if (capturePreviewFrames && (frameIndex % previewStride == 0 || frameIndex == totalFrames - 1))
                     {
                         previewCopy = CreateScaledCopy(captureRT, prevW, prevH);
                         if (previewCopy != null)
@@ -594,6 +651,16 @@ namespace ReplayGif
                 if (captureTex != null)
                 {
                     UnityEngine.Object.Destroy(captureTex);
+                }
+
+                if (overlayTex != null)
+                {
+                    if (overlayTex is RenderTexture rtOverlay)
+                    {
+                        rtOverlay.Release();
+                    }
+
+                    UnityEngine.Object.Destroy(overlayTex);
                 }
 
                 if (captureRT != null)

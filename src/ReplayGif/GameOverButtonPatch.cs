@@ -378,7 +378,13 @@ namespace ReplayGif
             ReplayGifEditorUI.Open(screen, appScope, RunRecorder.CurrentRecording);
         }
 
-        private static TouchButton ResolvePauseMovieButton(GameOverScreen screen)
+        internal static Sprite ResolveMovieIconSprite(ScreenStack screenStack = null)
+        {
+            TouchButton src = ResolvePauseMovieButton(null, screenStack);
+            return FindIconSpriteInButton(src);
+        }
+
+        private static TouchButton ResolvePauseMovieButton(GameOverScreen screen, ScreenStack explicitStack = null)
         {
             if (_cachedPauseMovieButton != null)
             {
@@ -410,7 +416,7 @@ namespace ReplayGif
 
                 if (pauseScreen == null)
                 {
-                    ScreenStack stack = ScreenStackField?.GetValue(screen) as ScreenStack;
+                    ScreenStack stack = explicitStack ?? (screen != null ? ScreenStackField?.GetValue(screen) as ScreenStack : null);
                     if (stack != null)
                     {
                         pauseScreen = stack.CreateOrRetrieveScreen<PauseScreen>(ScreenStack.MotorwaysScreen.Pause);
