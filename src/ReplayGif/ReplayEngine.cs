@@ -344,7 +344,9 @@ namespace ReplayGif
                     }
                 }
 
-                // 4. Compute fixed max-zoom camera framing matching the final playable area of the run.
+                // 4. Compute output aspect ratio from the final playable area, then track the city's
+                // natural camera zoom-out curve (ClockModel.ExpansionTime) per frame so the GIF
+                // starts zoomed in and pulls back smoothly to reveal the full map like live gameplay.
                 City replayCity = replayGame.Scope.Get<City>();
                 ClockModel clockModel = sim.GetModel<ClockModel>();
                 if (replayCity == null || clockModel == null || simClock == null)
@@ -357,20 +359,17 @@ namespace ReplayGif
                     ? recording.FinalExpansionTime
                     : clockModel.ExpansionTime;
 
-                RectFixed playableTiles = replayCity.GetSimulationPlayableAreaAtTime(
+                RectFixed finalPlayableTiles = replayCity.GetSimulationPlayableAreaAtTime(
                     framingExpansionTime,
                     City.PlayableAreaRoundingType.AllowPartialTiles);
 
                 float tileW = (float)TilemapModel.TileWidth;
-                float padWorld = tileW * 1.5f;
-                float worldMinX = (float)playableTiles.xMin * tileW - padWorld;
-                float worldMinY = (float)playableTiles.yMin * tileW - padWorld;
-                float worldWidth = Mathf.Max(tileW * 8f, (float)playableTiles.width * tileW + padWorld * 2f);
-                float worldHeight = Mathf.Max(tileW * 6f, (float)playableTiles.height * tileW + padWorld * 2f);
-                float centerX = worldMinX + worldWidth * 0.5f;
-                float centerY = worldMinY + worldHeight * 0.5f;
+                float finalPadWorld = tileW * 1.5f;
+                float finalPlayableHeightTiles = Mathf.Max(1f, (float)finalPlayableTiles.height);
+                float finalWorldWidth = Mathf.Max(tileW * 8f, (float)finalPlayableTiles.width * tileW + finalPadWorld * 2f);
+                float finalWorldHeight = Mathf.Max(tileW * 6f, (float)finalPlayableTiles.height * tileW + finalPadWorld * 2f);
 
-                float aspect = worldWidth / worldHeight;
+                float aspect = finalWorldWidth / finalWorldHeight;
                 int outWidth;
                 int outHeight;
                 if (aspect >= 1f)
@@ -399,9 +398,8 @@ namespace ReplayGif
 
                 float targetAspect = (float)outWidth / outHeight;
                 captureCam.targetTexture = captureRT;
-                captureCam.orthographicSize = Mathf.Max(worldHeight * 0.5f, (worldWidth * 0.5f) / targetAspect);
-                captureCam.transform.position = new Vector3(centerX, centerY, captureCam.transform.position.z);
                 captureCam.transform.rotation = Quaternion.identity;
+                ApplyPlayableAreaCameraFraming(captureCam, replayCity, clockModel.ExpansionTime, finalPlayableHeightTiles, targetAspect);
 
                 if (gameCamera != null)
                 {
@@ -530,6 +528,14 @@ namespace ReplayGif
                     {
                         Canvas.ForceUpdateCanvases();
                     }
+
+                    // Update camera zoom & center to follow Mini Motorways' natural map expansion curve.
+                    ApplyPlayableAreaCameraFraming(
+                        captureCam,
+                        replayCity,
+                        clockModel.ExpansionTime,
+                        finalPlayableHeightTiles,
+                        targetAspect);
 
                     // Render offscreen frame.
                     captureCam.Render();
@@ -1734,6 +1740,35 @@ namespace ReplayGif
             PlayingBackSimJournalField?.SetValue(replayGame, true);
             Plugin.Log?.LogInfo($"Scheduled {scheduled}/{recording.Commands.Count} commands into isolated replay simulation.");
             return foundInitCity;
+        }
+
+        private static void ApplyPlayableAreaCameraFraming(
+            Camera captureCam,
+            City replayCity,
+            Fix64 expansionTime,
+            float finalPlayableHeightTiles,
+            float targetAspect)
+        {
+            if (captureCam == null || replayCity == null)
+            {
+                return;
+            }
+
+            RectFixed playableTiles = replayCity.GetSimulationPlayableAreaAtTime(
+                expansionTime,
+                City.PlayableAreaRoundingType.AllowPartialTiles);
+
+            float tileW = (float)TilemapModel.TileWidth;
+            float zoomRatio = Mathf.Clamp((float)playableTiles.height / Mathf.Max(1f, finalPlayableHeightTiles), 0.5f, 1f);
+            float padWorld = tileW * 1.5f * zoomRatio;
+
+            float worldWidth = Mathf.Max(tileW * 8f, (float)playableTiles.width * tileW + padWorld * 2f);
+            float worldHeight = Mathf.Max(tileW * 6f, (float)playableTiles.height * tileW + padWorld * 2f);
+            float centerX = ((float)playableTiles.xMin + (float)playableTiles.width * 0.5f) * tileW;
+            float centerY = ((float)playableTiles.yMin + (float)playableTiles.height * 0.5f) * tileW;
+
+            captureCam.orthographicSize = Mathf.Max(worldHeight * 0.5f, (worldWidth * 0.5f) / targetAspect);
+            captureCam.transform.position = new Vector3(centerX, centerY, captureCam.transform.position.z);
         }
 
         private static int MakeEven(int value)
