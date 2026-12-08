@@ -51,7 +51,10 @@ namespace ReplayGif
         {
             if (__instance?.FadeToBlackCanvas == null)
             {
-                Plugin.Log?.LogWarning("ScreenStack.Start fired, but FadeToBlackCanvas was null.");
+                if (ModDebugFlags.DebugMode)
+                {
+                    Plugin.Log?.LogWarning("ScreenStack.Start fired, but FadeToBlackCanvas was null.");
+                }
                 return;
             }
 
@@ -61,11 +64,16 @@ namespace ReplayGif
                 Object.Destroy(existing.gameObject);
             }
 
+            if (!ModDebugFlags.DebugMode)
+            {
+                return;
+            }
+
             GameObject bannerObj = new GameObject(BannerObjectName);
             bannerObj.transform.SetParent(__instance.FadeToBlackCanvas.transform, false);
 
             TextMeshProUGUI label = bannerObj.AddComponent<TextMeshProUGUI>();
-            label.SetText("REPLAYGIF MOD LOADED - TEST 12", true);
+            label.SetText("REPLAYGIF MOD LOADED - DEBUG ON", true);
             label.fontSize = 32f;
             label.fontStyle = FontStyles.Bold;
             label.color = Color.magenta;

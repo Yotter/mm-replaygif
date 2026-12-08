@@ -308,6 +308,7 @@ public static class ModDebugFlags
 ```
 
 ### What `ModDebugFlags.DebugMode = true` Enables
+- **On-Screen Debug Smoke-Test Banner:** Displays `"REPLAYGIF MOD LOADED - DEBUG ON"` in the top-left corner so you can immediately confirm the mod is running in debug mode (hidden automatically when `DebugMode = false`).
 - **`F6` 10× Debug Fast-Forward:** Toggles 10× simulation speed during active gameplay (with a pulsing on-screen banner while active). Automatically disables on Game Over, menu exit, or when opening the GIF editor.
 - **`F7` Save Run Fixture:** Saves the current `RunRecorder` recording to `Pictures/Mini Motorways/ReplayFixtures/<City>_<Timestamp>.mmreplay` for reuse with the CLI.
 - **Leaderboard Submission Blocking:** Blocks all live Steamworks score uploads (`LeaderboardService.SubmitScore`, `SteamworksLeaderboardBackend.SubmitScore`, `SteamworksApi.SubmitScore`, `MotorwaysGame.UpdateLeaderboardIfRequired`) and offline unsubmitted-score queuing (`MotorwaysExtendedUserProfile.LogUnsubmittedScore`).

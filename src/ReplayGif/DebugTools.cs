@@ -24,7 +24,7 @@ namespace ReplayGif
         /// - Suppressing persistent local stat &amp; achievement recording (while leaving
         ///   current-run Game Over / Photo Mode / Replay stats intact)
         /// </summary>
-        public static bool DebugMode = true;
+        public static bool DebugMode = false;
 
         public static KeyCode DebugFastForwardKey = KeyCode.F6;
         public static KeyCode DebugSaveFixtureKey = KeyCode.F7;
