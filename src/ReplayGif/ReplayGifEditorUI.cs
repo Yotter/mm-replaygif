@@ -238,9 +238,8 @@ namespace ReplayGif
 
             var options = new ReplayRenderOptions
             {
-                SpeedPreset = ReplaySpeedPreset.Fast200x,
-                PipMode = showPins ? ReplayPipMode.All : ReplayPipMode.None,
-                MaxCaptureDimension = TestOverrideMaxDim ?? 960
+                ShowPins = showPins,
+                MaxCaptureDimension = TestOverrideMaxDim ?? ReplayRenderOptions.DefaultMaxCaptureDimension
             };
 
             Material photoCopyMat = PhotoCopyMaterialField?.GetValue(_photoScreen) as Material;
@@ -250,7 +249,6 @@ namespace ReplayGif
                 appScope: _appScope,
                 recording: _recording,
                 options: options,
-                themeController: null, // Preserve active game's live theme & colorblind palette as-is.
                 encoder: new GifReplayEncoder(),
                 cachedCityPrefab: _cachedCityPrefab,
                 onCityPrefabLoaded: prefab => _cachedCityPrefab = prefab,

@@ -7,6 +7,7 @@ namespace ReplayGifCli;
 internal static class Program
 {
     private const string DefaultGameDir = @"C:\Program Files (x86)\Steam\steamapps\common\Mini Motorways";
+    private const string DefaultFixtureFileName = "losangeles_human_run.mmreplay";
     private const string JobEnvVar = "REPLAYGIF_JOB_FILE";
 
     private static int Main(string[] args)
@@ -92,7 +93,6 @@ internal static class Program
         {
             "test" => RunSuiteCommand(gameDir, gameExe, logFile, fixturesDir, outputDir, tempDir, options),
             "render" => RunRenderCommand(gameDir, gameExe, logFile, fixturesDir, outputDir, tempDir, options),
-            "generate" => RunGenerateCommand(gameDir, gameExe, logFile, fixturesDir, tempDir, options),
             "play" => RunPlayCommand(gameDir, gameExe, logFile, fixturesDir, tempDir, options),
             "list-maps" => RunListMapsCommand(gameDir, gameExe, logFile, tempDir, options),
             _ => UnknownCommand(command)
@@ -106,6 +106,19 @@ internal static class Program
         return 2;
     }
 
+    private static string ResolveFixturePath(string fixturesDir, Dictionary<string, string> opts, out string? error)
+    {
+        error = null;
+        string defaultFixture = Path.Combine(fixturesDir, DefaultFixtureFileName);
+        string fixture = Path.GetFullPath(GetOpt(opts, "fixture", defaultFixture));
+        if (!File.Exists(fixture))
+        {
+            error = $"Fixture file not found: {fixture}";
+        }
+
+        return fixture;
+    }
+
     private static int RunSuiteCommand(
         string gameDir,
         string gameExe,
@@ -115,6 +128,13 @@ internal static class Program
         string tempDir,
         Dictionary<string, string> opts)
     {
+        string fixture = ResolveFixturePath(fixturesDir, opts, out string? fixtureErr);
+        if (fixtureErr != null)
+        {
+            WriteError(fixtureErr);
+            return 2;
+        }
+
         string filter = GetOpt(opts, "filter", "");
         bool keepGifs = HasFlag(opts, "keep-gifs");
         int maxDim = GetIntOpt(opts, "max-dim", 480);
@@ -124,16 +144,17 @@ internal static class Program
         var job = new Dictionary<string, string>
         {
             ["command"] = "suite",
+            ["fixture"] = fixture,
             ["filter"] = filter,
             ["keep_gifs"] = keepGifs ? "true" : "false",
             ["max_dim"] = maxDim.ToString(),
-            ["temp_dir"] = gifDir,
-            ["fixture_dir"] = fixturesDir
+            ["temp_dir"] = gifDir
         };
 
         Console.WriteLine();
         WriteHeader("ReplayGif Automated Test Suite");
         Console.WriteLine($"  Mode:     GPU batchmode (-batchmode, save & leaderboard isolation ACTIVE)");
+        Console.WriteLine($"  Fixture:  {fixture}");
         Console.WriteLine($"  Filter:   {(string.IsNullOrEmpty(filter) ? "(all tests)" : filter)}");
         Console.WriteLine($"  KeepGIFs: {(keepGifs ? gifDir : "false (auto-delete after validation)")}");
         Console.WriteLine();
@@ -200,57 +221,35 @@ internal static class Program
         string tempDir,
         Dictionary<string, string> opts)
     {
-        string map = GetOpt(opts, "map", "LosAngeles");
-        string fixture = GetOpt(opts, "fixture", "");
-        string speed = GetOpt(opts, "speed", "75x");
-        string pips = GetOpt(opts, "pips", "all");
-        string theme = GetOpt(opts, "theme", "light");
-        bool colorblind = HasFlag(opts, "colorblind");
-        string fps = GetOpt(opts, "fps", "12");
-        string maxDim = GetOpt(opts, "max-dim", "960");
-        string days = GetOpt(opts, "days", "16");
-        string seed = GetOpt(opts, "seed", "20260401");
-        string mode = GetOpt(opts, "mode", "Normal");
-        int timeoutSec = GetIntOpt(opts, "timeout", 240);
-
-        if (!string.IsNullOrEmpty(fixture))
+        string fixture = ResolveFixturePath(fixturesDir, opts, out string? fixtureErr);
+        if (fixtureErr != null)
         {
-            fixture = Path.GetFullPath(fixture);
-            if (!File.Exists(fixture))
-            {
-                WriteError($"Fixture file not found: {fixture}");
-                return 2;
-            }
+            WriteError(fixtureErr);
+            return 2;
         }
 
-        string nameStem = !string.IsNullOrEmpty(fixture)
-            ? Path.GetFileNameWithoutExtension(fixture)
-            : map.ToLowerInvariant();
-        string defaultOut = Path.Combine(
-            outputDir,
-            $"{nameStem}_{speed}_{pips}_{theme}{(colorblind ? "_cb" : "")}.gif");
+        string pinsRaw = GetOpt(opts, "pins", GetOpt(opts, "pips", "on")).Trim().ToLowerInvariant();
+        bool showPins = pinsRaw is not ("off" or "none" or "false" or "0");
+        string maxDim = GetOpt(opts, "max-dim", "960");
+        int timeoutSec = GetIntOpt(opts, "timeout", 240);
+
+        string nameStem = Path.GetFileNameWithoutExtension(fixture);
+        string pinsLabel = showPins ? "pins" : "nopins";
+        string defaultOut = Path.Combine(outputDir, $"{nameStem}_{pinsLabel}.gif");
         string outPath = Path.GetFullPath(GetOpt(opts, "out", defaultOut));
 
         var job = new Dictionary<string, string>
         {
             ["command"] = "render",
-            ["map"] = map,
             ["fixture"] = fixture,
-            ["days"] = days,
-            ["seed"] = seed,
-            ["mode"] = mode,
-            ["speed"] = speed,
-            ["pips"] = pips,
-            ["theme"] = theme,
-            ["colorblind"] = colorblind ? "true" : "false",
-            ["fps"] = fps,
+            ["pins"] = showPins ? "true" : "false",
             ["max_dim"] = maxDim,
             ["out"] = outPath
         };
 
         WriteHeader("ReplayGif On-the-Spot GIF Render");
-        Console.WriteLine($"  Source: {(string.IsNullOrEmpty(fixture) ? $"Generate {map} ({mode}, ~{days}d)" : fixture)}");
-        Console.WriteLine($"  Options: speed={speed}, pips={pips}, theme={theme}{(colorblind ? "+colorblind" : "")}, fps={fps}, maxDim={maxDim}");
+        Console.WriteLine($"  Fixture: {fixture}");
+        Console.WriteLine($"  Options: pins={(showPins ? "on" : "off")}, maxDim={maxDim} (200x, 12fps, active game theme)");
         Console.WriteLine($"  Output:  {outPath}");
         Console.WriteLine();
 
@@ -263,63 +262,7 @@ internal static class Program
         }
 
         WriteColored($"[OK] {result.Summary}\n", ConsoleColor.Green);
-        if (result.Extra.TryGetValue("features", out string? feats) && !string.IsNullOrEmpty(feats))
-        {
-            Console.WriteLine($"     Features: {feats}");
-        }
-        Console.WriteLine($"     Saved:    {outPath}");
-        return 0;
-    }
-
-    private static int RunGenerateCommand(
-        string gameDir,
-        string gameExe,
-        string logFile,
-        string fixturesDir,
-        string tempDir,
-        Dictionary<string, string> opts)
-    {
-        string map = GetOpt(opts, "map", "LosAngeles");
-        string mode = GetOpt(opts, "mode", "Normal");
-        string days = GetOpt(opts, "days", "35");
-        string targetScore = GetOpt(opts, "target-score", "0");
-        string seed = GetOpt(opts, "seed", "20260401");
-        string resumeAtDay = GetOpt(opts, "resume-at-day", "0");
-        int timeoutSec = GetIntOpt(opts, "timeout", 240);
-
-        string defaultOut = Path.Combine(fixturesDir, $"{map.ToLowerInvariant()}_{mode.ToLowerInvariant()}_d{days}.mmreplay");
-        string outPath = Path.GetFullPath(GetOpt(opts, "out", defaultOut));
-
-        var job = new Dictionary<string, string>
-        {
-            ["command"] = "generate",
-            ["map"] = map,
-            ["mode"] = mode,
-            ["days"] = days,
-            ["target_score"] = targetScore,
-            ["seed"] = seed,
-            ["resume_at_day"] = resumeAtDay,
-            ["out"] = outPath
-        };
-
-        WriteHeader("ReplayGif Synthetic Run Generator");
-        Console.WriteLine($"  Map: {map} ({mode}), targetDays={days}, seed={seed}{(resumeAtDay != "0" ? $", resumeAtDay={resumeAtDay}" : "")}");
-        Console.WriteLine($"  Out: {outPath}");
-        Console.WriteLine();
-
-        var (exitOk, result, rawLog) = ExecuteGameJob(gameDir, gameExe, logFile, tempDir, job, headless: true, timeoutSec);
-        if (!exitOk || result == null || result.Status != "ok")
-        {
-            WriteError(result?.Summary ?? "Fixture generation failed.");
-            PrintLogErrors(rawLog);
-            return 1;
-        }
-
-        WriteColored($"[OK] {result.Summary}\n", ConsoleColor.Green);
-        if (result.Extra.TryGetValue("features", out string? feats) && !string.IsNullOrEmpty(feats))
-        {
-            Console.WriteLine($"     Features: {feats}");
-        }
+        Console.WriteLine($"     Saved: {outPath}");
         return 0;
     }
 
@@ -331,11 +274,7 @@ internal static class Program
         string tempDir,
         Dictionary<string, string> opts)
     {
-        string map = GetOpt(opts, "map", "LosAngeles");
-        string mode = GetOpt(opts, "mode", "Normal");
         string state = GetOpt(opts, "state", "gameover").ToLowerInvariant();
-        string days = GetOpt(opts, "days", "35");
-        string seed = GetOpt(opts, "seed", "20260401");
         int timeoutSec = GetIntOpt(opts, "timeout", 300);
 
         if (state is not ("before-gameover" or "before" or "gameover" or "editor"))
@@ -344,29 +283,23 @@ internal static class Program
             return 2;
         }
 
-        string defaultFixture = Path.Combine(fixturesDir, $"preset_{map.ToLowerInvariant()}_{mode.ToLowerInvariant()}_d{days}.mmreplay");
-        bool explicitFixture = opts.ContainsKey("fixture");
-        string fixture = Path.GetFullPath(GetOpt(opts, "fixture", defaultFixture));
-        if (explicitFixture && !File.Exists(fixture))
+        string fixture = ResolveFixturePath(fixturesDir, opts, out string? fixtureErr);
+        if (fixtureErr != null)
         {
-            WriteError($"Fixture file not found: {fixture}");
+            WriteError(fixtureErr);
             return 2;
         }
 
         var job = new Dictionary<string, string>
         {
             ["command"] = "play",
-            ["map"] = map,
-            ["mode"] = mode,
-            ["days"] = days,
-            ["seed"] = seed,
             ["state"] = state,
             ["fixture"] = fixture
         };
 
         WriteHeader("ReplayGif Interactive Endgame Launcher");
         Console.WriteLine($"  Target State: {state}");
-        Console.WriteLine($"  Fixture:      {fixture} {(File.Exists(fixture) ? "(cached)" : "(will generate & cache on first run)")}");
+        Console.WriteLine($"  Fixture:      {fixture}");
         Console.WriteLine($"  Safety:       Save, stat & Steam Cloud isolation ACTIVE");
         Console.WriteLine();
 
@@ -420,10 +353,6 @@ internal static class Program
         }
 
         WriteColored($"[READY] {res.Summary}\n", ConsoleColor.Green);
-        if (res.Extra.TryGetValue("features", out string? feats) && !string.IsNullOrEmpty(feats))
-        {
-            Console.WriteLine($"        Features: {feats}");
-        }
         if (state is "before-gameover" or "before")
         {
             Console.WriteLine("        Game started PAUSED right before Game Over (press Space or click Play to resume).");
@@ -555,11 +484,16 @@ internal static class Program
             bool exited = proc.WaitForExit(timeoutSec * 1000);
             if (!exited)
             {
-                try { proc.Kill(entireProcessTree: true); } catch { }
+                try
+                {
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(3000);
+                }
+                catch { }
                 WriteError($"Timed out after {timeoutSec}s waiting for Mini Motorways job '{job["command"]}'.");
             }
 
-            string rawLog = File.Exists(logFile) ? File.ReadAllText(logFile) : "";
+            string rawLog = ReadFileShared(logFile);
             HarnessResult? result = TryReadResult(resultFile);
             bool succeeded = exited && result != null && string.Equals(result.Status, "ok", StringComparison.OrdinalIgnoreCase);
             return (succeeded, result, rawLog);
@@ -685,6 +619,21 @@ internal static class Program
     private static bool HasFlag(Dictionary<string, string> opts, string key) =>
         opts.TryGetValue(key, out string? v) && !string.Equals(v, "false", StringComparison.OrdinalIgnoreCase);
 
+    private static string ReadFileShared(string path)
+    {
+        if (!File.Exists(path)) return "";
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(fs, Encoding.UTF8);
+            return reader.ReadToEnd();
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
     private static void TryDelete(string path)
     {
         try { if (File.Exists(path)) File.Delete(path); } catch { }
@@ -725,9 +674,6 @@ internal static class Program
             case "play":
                 PrintPlayHelp();
                 return 0;
-            case "generate":
-                PrintGenerateHelp();
-                return 0;
             case "list-maps":
                 PrintListMapsHelp();
                 return 0;
@@ -747,9 +693,8 @@ Usage:
 
 Commands:
   test         Build mod & run full automated test suite (generates, verifies & deletes GIFs).
-  render       Generate a GIF on the spot using the active ReplayEngine implementation.
-  play         Launch Mini Motorways directly into a preset/custom run before/after Game Over.
-  generate     Programmatically play & save a deterministic .mmreplay run fixture.
+  render       Render a GIF on the spot from a recorded .mmreplay fixture.
+  play         Launch Mini Motorways directly into a recorded run before/after Game Over.
   list-maps    Query Mini Motorways' MapLibrary and print all maps & features (trains/boats/tunnels).
 
 Common Options:
@@ -771,15 +716,17 @@ In-game DebugMode Hotkeys:
         Console.WriteLine(@"
 Command: test
   Build & deploy ReplayGif.dll and run the automated end-to-end test suite in headless
-  GPU batchmode (-batchmode). Validates GIF binaries and rendered pixels, cleans up
-  temporary GIFs automatically, and checks BepInEx/LogOutput.log for errors.
+  GPU batchmode (-batchmode) using a recorded .mmreplay fixture. Validates GIF binaries,
+  rendered pixels, pulse suppression, and the Photo-Mode UI, then cleans up temporary
+  GIFs automatically and checks BepInEx/LogOutput.log for errors.
   Save, stat, and Steam Cloud isolation are always active.
 
 Usage:
   .\replaygif.ps1 test [options]
 
 Options:
-  --filter <text>     Run only test cases whose name contains <text> (e.g. trains, pips, themes, ui)
+  --fixture <path>    Path to a .mmreplay fixture (default: tests/fixtures/losangeles_human_run.mmreplay)
+  --filter <text>     Run only test cases whose name contains <text> (e.g. pins, pulse, ui)
   --keep-gifs         Keep generated GIFs in tests/output/suite_gifs/ instead of deleting them
   --max-dim <px>      Max capture dimension for suite GIFs (default: 480)
   --no-build          Skip building and deploying ReplayGif.dll before running
@@ -789,7 +736,8 @@ Options:
 
 Examples:
   .\replaygif.ps1 test
-  .\replaygif.ps1 test --filter pips
+  .\replaygif.ps1 test --filter ui
+  .\replaygif.ps1 test --fixture ""C:\Users\...\Mini Motorways\ReplayFixtures\my_run.mmreplay""
   .\replaygif.ps1 test --keep-gifs --max-dim 960
 ");
     }
@@ -798,34 +746,28 @@ Examples:
     {
         Console.WriteLine(@"
 Command: render
-  Render a GIF on the spot in headless GPU batchmode using the active ReplayEngine,
-  GifReplayEncoder, and ReplayThemeController implementation — either from an existing
-  .mmreplay fixture or by generating a fresh deterministic run on the fly.
+  Render a timelapse GIF on the spot in headless GPU batchmode from a recorded .mmreplay
+  fixture using the active ReplayEngine & GifReplayEncoder settings (200x, 12fps, active
+  game theme).
 
 Usage:
   .\replaygif.ps1 render [options]
 
 Options:
-  --fixture <path>              Path to an existing .mmreplay fixture (quote paths with spaces)
-  --map <CityName>              Map name when generating on the fly (default: LosAngeles)
-  --mode <Normal|Expert>        Game mode when generating on the fly (default: Normal)
-  --days <n>                    Target run days when generating on the fly (default: 16)
-  --seed <uint64>               Deterministic RNG seed when generating on the fly (default: 20260401)
-  --speed <25x|75x|200x>        Timelapse playback speed preset (default: 75x)
-  --pips <none|overflow|all>    Destination pin visibility mode (default: all)
-  --theme <light|dark|standard> Map color theme (default: light)
-  --colorblind                  Apply the player's Colorblind building palette
-  --fps <n>                     Output GIF framerate (default: 12)
-  --max-dim <px>                Max output width/height in pixels (default: 960)
-  --out <path.gif>              Output GIF file path (default: tests/output/<name>_<speed>_<pips>_<theme>.gif)
-  --no-build                    Skip building and deploying ReplayGif.dll before running
-  --game-dir <path>             Override Mini Motorways install directory (or set MINI_MOTORWAYS_DIR)
-  --timeout <sec>               Process timeout in seconds (default: 240)
-  --help, -h                    Print this help message and exit without running
+  --fixture <path>    Path to a .mmreplay fixture (default: tests/fixtures/losangeles_human_run.mmreplay;
+                      quote paths containing spaces)
+  --pins <on|off>     Show or hide destination pins (default: on)
+  --max-dim <px>      Max output width/height in pixels (default: 960)
+  --out <path.gif>    Output GIF file path (default: tests/output/<name>_<pins|nopins>.gif)
+  --no-build          Skip building and deploying ReplayGif.dll before running
+  --game-dir <path>   Override Mini Motorways install directory (or set MINI_MOTORWAYS_DIR)
+  --timeout <sec>     Process timeout in seconds (default: 240)
+  --help, -h          Print this help message and exit without running
 
 Examples:
-  .\replaygif.ps1 render --map LosAngeles --speed 75x --pips all --theme dark --out tests\output\la_dark.gif
-  .\replaygif.ps1 render --fixture ""C:\Users\...\Mini Motorways\ReplayFixtures\my_run.mmreplay"" --speed 200x --pips overflow --theme standard
+  .\replaygif.ps1 render
+  .\replaygif.ps1 render --pins off --out tests\output\la_clean.gif
+  .\replaygif.ps1 render --fixture ""C:\Users\...\Mini Motorways\ReplayFixtures\my_run.mmreplay"" --pins on
 ");
     }
 
@@ -834,8 +776,8 @@ Examples:
         Console.WriteLine(@"
 Command: play
   Launch a visible Mini Motorways window (with save, stat, and Steam Cloud isolation active)
-  and fast-forward a preset or custom .mmreplay run straight into an endgame state for
-  interactive visual and GIF editor iteration.
+  and fast-forward a recorded .mmreplay run straight into an endgame state for interactive
+  visual and GIF editor iteration.
 
 Usage:
   .\replaygif.ps1 play [options]
@@ -844,12 +786,8 @@ Options:
   --state <before-gameover|gameover|editor>
                       Target screen/state (default: gameover).
                       'before-gameover' (alias 'before') starts PAUSED right before Game Over.
-  --fixture <path>    Custom .mmreplay fixture (human-recorded via F7 or synthetic; quote paths with spaces)
-  --map <CityName>    Map name for auto-generated preset (default: LosAngeles)
-  --mode <Normal|Expert>
-                      Game mode for auto-generated preset (default: Normal)
-  --days <n>          Target days for auto-generated preset, cached in tests/fixtures/ (default: 35)
-  --seed <uint64>     Deterministic RNG seed for auto-generated preset (default: 20260401)
+  --fixture <path>    Path to a .mmreplay fixture (default: tests/fixtures/losangeles_human_run.mmreplay;
+                      quote paths containing spaces)
   --no-build          Skip building and deploying ReplayGif.dll before running
   --game-dir <path>   Override Mini Motorways install directory (or set MINI_MOTORWAYS_DIR)
   --timeout <sec>     Startup/fast-forward timeout in seconds (default: 300)
@@ -857,37 +795,8 @@ Options:
 
 Examples:
   .\replaygif.ps1 play --state before-gameover
-  .\replaygif.ps1 play --state editor --map HongKong --days 30
+  .\replaygif.ps1 play --state editor
   .\replaygif.ps1 play --fixture ""C:\Users\...\Mini Motorways\ReplayFixtures\my_run.mmreplay"" --state gameover
-");
-    }
-
-    private static void PrintGenerateHelp()
-    {
-        Console.WriteLine(@"
-Command: generate
-  Programmatically play and save a deterministic .mmreplay run fixture using Mini Motorways'
-  real simulation engine (SyntheticRunGenerator) in headless mode.
-
-Usage:
-  .\replaygif.ps1 generate [options]
-
-Options:
-  --map <CityName>       Map name (default: LosAngeles)
-  --mode <Normal|Expert> Game mode (default: Normal)
-  --days <n>             Target days before letting the run reach natural Game Over (default: 35)
-  --target-score <n>     Minimum score to reach before letting the run expire (default: 0)
-  --seed <uint64>        Deterministic RNG seed (default: 20260401)
-  --resume-at-day <n>    Capture mid-run StartedFromSavedGame snapshot at day N (default: 0)
-  --out <path.mmreplay>  Output fixture path (default: tests/fixtures/<map>_<mode>_d<days>.mmreplay)
-  --no-build             Skip building and deploying ReplayGif.dll before running
-  --game-dir <path>      Override Mini Motorways install directory (or set MINI_MOTORWAYS_DIR)
-  --timeout <sec>        Process timeout in seconds (default: 240)
-  --help, -h             Print this help message and exit without running
-
-Examples:
-  .\replaygif.ps1 generate --map London --days 30 --out tests\fixtures\london_d30.mmreplay
-  .\replaygif.ps1 generate --map LosAngeles --days 14 --resume-at-day 5 --out tests\fixtures\la_resumed.mmreplay
 ");
     }
 

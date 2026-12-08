@@ -5,149 +5,38 @@ using Motorways;
 
 namespace ReplayGif
 {
-    public enum ReplaySpeedPreset
-    {
-        Slow25x = 0,
-        Medium75x = 1,
-        Fast200x = 2
-    }
-
-    public enum ReplayPipMode
-    {
-        None = 0,
-        OverflowOnly = 1,
-        All = 2
-    }
-
-    public enum ReplayThemeChoice
-    {
-        Light = 0,
-        Dark = 1,
-        Standard = 2
-    }
-
-    public static class ReplayPresetExtensions
-    {
-        public static float GetMultiplier(this ReplaySpeedPreset preset)
-        {
-            switch (preset)
-            {
-                case ReplaySpeedPreset.Slow25x:
-                    return 25f;
-                case ReplaySpeedPreset.Medium75x:
-                    return 75f;
-                case ReplaySpeedPreset.Fast200x:
-                    return 200f;
-                default:
-                    return 75f;
-            }
-        }
-
-        public static string GetLabel(this ReplaySpeedPreset preset)
-        {
-            switch (preset)
-            {
-                case ReplaySpeedPreset.Slow25x:
-                    return "25x";
-                case ReplaySpeedPreset.Medium75x:
-                    return "75x";
-                case ReplaySpeedPreset.Fast200x:
-                    return "200x";
-                default:
-                    return "75x";
-            }
-        }
-
-        public static string GetLabel(this ReplayPipMode mode)
-        {
-            switch (mode)
-            {
-                case ReplayPipMode.None:
-                    return "None";
-                case ReplayPipMode.OverflowOnly:
-                    return "Overflow";
-                case ReplayPipMode.All:
-                    return "All";
-                default:
-                    return "None";
-            }
-        }
-
-        public static string GetLabel(this ReplayThemeChoice theme)
-        {
-            switch (theme)
-            {
-                case ReplayThemeChoice.Light:
-                    return "Light";
-                case ReplayThemeChoice.Dark:
-                    return "Dark";
-                case ReplayThemeChoice.Standard:
-                    return "Standard";
-                default:
-                    return "Light";
-            }
-        }
-
-        public static MotorwaysThemePreference ToBasePreference(this ReplayThemeChoice theme)
-        {
-            switch (theme)
-            {
-                case ReplayThemeChoice.Dark:
-                    return MotorwaysThemePreference.Dark;
-                case ReplayThemeChoice.Standard:
-                    return MotorwaysThemePreference.Maps;
-                default:
-                    return MotorwaysThemePreference.Colorful;
-            }
-        }
-
-        public static ReplayThemeChoice FromPreference(MotorwaysThemePreference preference)
-        {
-            switch (preference)
-            {
-                case MotorwaysThemePreference.Dark:
-                case MotorwaysThemePreference.DarkColorblind:
-                    return ReplayThemeChoice.Dark;
-                case MotorwaysThemePreference.Maps:
-                    return ReplayThemeChoice.Standard;
-                default:
-                    return ReplayThemeChoice.Light;
-            }
-        }
-    }
-
     public sealed class ReplayRenderOptions
     {
-        public ReplaySpeedPreset SpeedPreset = ReplaySpeedPreset.Medium75x;
-        public ReplayPipMode PipMode = ReplayPipMode.None;
-        public ReplayThemeChoice ThemeChoice = ReplayThemeChoice.Light;
-
-        // Parameterized for future 30-60 fps MP4 export; defaults to 12 fps for GIFs (matching MovieScreen).
-        public float FrameRate = 12f;
-
-        // Longest output side in pixels (even dimension for video encoder compatibility).
-        public int MaxCaptureDimension = 960;
+        // Fixed timelapse render constants (developers can adjust defaults here).
+        public const float DefaultSpeedMultiplier = 200f;
+        public const float DefaultFrameRate = 12f;
+        public const int DefaultMaxCaptureDimension = 960;
 
         // Road-following view sub-step window (in in-game seconds) right before each captured frame
         // so VehicleTrailRenderer renders long, curved motion-blur trails along roads.
-        public float TrailWarmUpSeconds = 2.4f;
+        public const float DefaultTrailWarmUpSeconds = 2.4f;
 
         // Lifetime (in in-game seconds) configured on VehicleTrailRenderer so trails span ~2-3 tiles
         // cleanly even when zoomed out to the entire city.
-        public float TrailLifetimeSeconds = 2.2f;
+        public const float DefaultTrailLifetimeSeconds = 2.2f;
 
         // Maximum simulation time per trail sub-step (matches 10 Hz simulation timestep).
-        public float TrailSubStepSeconds = 0.1f;
+        public const float DefaultTrailSubStepSeconds = 0.1f;
 
-        public float SpeedMultiplier => SpeedPreset.GetMultiplier();
+        public bool ShowPins = true;
+        public float SpeedMultiplier = DefaultSpeedMultiplier;
+        public float FrameRate = DefaultFrameRate;
+        public int MaxCaptureDimension = DefaultMaxCaptureDimension;
+        public float TrailWarmUpSeconds = DefaultTrailWarmUpSeconds;
+        public float TrailLifetimeSeconds = DefaultTrailLifetimeSeconds;
+        public float TrailSubStepSeconds = DefaultTrailSubStepSeconds;
 
         public ReplayRenderOptions Clone()
         {
             return new ReplayRenderOptions
             {
-                SpeedPreset = SpeedPreset,
-                PipMode = PipMode,
-                ThemeChoice = ThemeChoice,
+                ShowPins = ShowPins,
+                SpeedMultiplier = SpeedMultiplier,
                 FrameRate = FrameRate,
                 MaxCaptureDimension = MaxCaptureDimension,
                 TrailWarmUpSeconds = TrailWarmUpSeconds,
@@ -238,7 +127,7 @@ namespace ReplayGif
             return true;
         }
 
-        public float EstimateOutputDurationSeconds(float speedMultiplier)
+        public float EstimateOutputDurationSeconds(float speedMultiplier = ReplayRenderOptions.DefaultSpeedMultiplier)
         {
             if (speedMultiplier <= 0f)
             {
@@ -248,7 +137,9 @@ namespace ReplayGif
             return (float)(InGameDurationSeconds / speedMultiplier);
         }
 
-        public int EstimateFrameCount(float speedMultiplier, float fps)
+        public int EstimateFrameCount(
+            float speedMultiplier = ReplayRenderOptions.DefaultSpeedMultiplier,
+            float fps = ReplayRenderOptions.DefaultFrameRate)
         {
             float duration = EstimateOutputDurationSeconds(speedMultiplier);
             return Math.Max(2, (int)Math.Ceiling(duration * fps) + 1);

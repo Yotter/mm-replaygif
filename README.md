@@ -4,6 +4,18 @@
 
 It records your run using deterministic command-log replay (ignoring player pauses, with a 500 MB emergency memory cap), adds a **Replay GIF** button directly above the Game Over screen's Photo Mode button, and opens a native Photo-Mode-style Replay GIF screen. Rendered timelapses capture your run with curved vehicle/train/ferry motion-blur trails and auto-save to the game's standard `Pictures/Mini Motorways/` folder.
 
+<p align="center">
+  <img src="docs/media/losangeles_timelapse.gif" alt="Example Los Angeles 113-day timelapse GIF exported with ReplayGif" width="720" />
+  <br />
+  <em>Example exported 200× timelapse GIF (Los Angeles, 3,274 commuters over 113 days) with Photo Mode text overlay.</em>
+</p>
+
+<p align="center">
+  <img src="docs/media/replay_gif_ui.png" alt="ReplayGif native Photo-Mode-style editor UI" width="720" />
+  <br />
+  <em>Photo-Mode-style Replay GIF screen: centered Pins and Text Overlay options, Back button, and right-side GIF export button.</em>
+</p>
+
 ---
 
 ## Installation
@@ -216,22 +228,22 @@ Pressing the **Replay GIF** button on the Game Over screen plays the native Phot
 
 | Control | Description |
 | --- | --- |
-| **Pins Toggle** *(left toolbar)* | Exact Photo Mode pin toggle. Turns destination pins **on** or **off** in both the live view and the exported timelapse GIF (overcrowding pulse ripples are always disabled so sped-up GIFs stay clean). |
+| **Pins Toggle** *(left toolbar)* | Exact Photo Mode pin toggle. Turns destination pins **on** or **off** in both the live view and the exported timelapse GIF (building-spawn, upgrade, disconnected-building, and overcrowding pulse ripples are always disabled so sped-up GIFs stay clean). |
 | **Text Overlay** *(left toolbar)* | Exact Photo Mode text overlay cycle (**None**, **City Name**, **City Name + Week/Milestone**, or **City Name + Score**, plus the mode/challenge overlay toggle in Endless/Expert/Creative/Challenge runs). Whatever text overlay you select is composited directly onto the exported GIF. |
 | **Create GIF Button** *(right side)* | Styled identically to Photo Mode's shutter button using the native GIF icon. Pressing it plays your full simulated city live in the background (starting zoomed in and pulling back naturally over time) while displaying Mini Motorways' native loading animation on the button. When finished, the GIF is automatically saved to `Pictures/Mini Motorways/` using Mini Motorways' native save pipeline (`ISoftwareCapabilities.SaveGif`) and confirmed with the game's standard GIF-saved popup. |
 | **Back Button** *(top-left)* | Native Photo Mode Back icon button. Cancels any in-progress GIF generation cleanly and plays Photo Mode's return-to-Game-Over animation. |
 
-*(The in-game UI renders at `200x` timelapse speed in your active game theme and colorblind palette. Custom `--speed`, `--pips`, and `--theme` overrides remain available in the developer CLI via `.\replaygif.ps1 render`.)*
+*(The mod exports at fixed constants defined in `ReplayRenderOptions` in `src/ReplayGif/ReplayModels.cs` — `200x` speed, `12 fps`, `960px` max side — using your active game theme and colorblind palette. Developers can adjust those constants in code if desired.)*
 
 ---
 
 ## Automated Testing & Iteration CLI
 
-ReplayGif includes a full automated testing and iteration CLI (`replaygif.ps1` → `src/ReplayGifCli/`) paired with an in-game harness (`src/ReplayGif/TestHarness.cs`) and a deterministic simulation bot (`src/ReplayGif/SyntheticRunGenerator.cs`).
+ReplayGif includes an automated testing and iteration CLI (`replaygif.ps1` → `src/ReplayGifCli/`) paired with an in-game harness (`src/ReplayGif/TestHarness.cs`).
 
 ### How It Works
-- **Programmatic real-simulation fixtures (`.mmreplay`):** Rather than relying on mocked/dummy data, `SyntheticRunGenerator` drives Mini Motorways' actual simulation engine using real `TileEditor`, `EditTileCommand`, and `SelectUpgradeCommand` calls (with A* pathfinding across roads, bridges, tunnels, rail crossings, and boat terminals). Runs are serialized losslessly to compact `.mmreplay` files (`src/ReplayGif/ReplayFixtureIO.cs`).
-- **Human-recorded fixtures supported too:** While `DebugMode` is enabled, you can press **`F7`** during or after any normal run to export it to `Pictures/Mini Motorways/ReplayFixtures/*.mmreplay` and pass it via `--fixture` to any CLI command.
+- **Real recorded run fixtures (`.mmreplay`):** The repository ships a real human-recorded Los Angeles run fixture (`tests/fixtures/losangeles_human_run.mmreplay`, 113 days / 3,274 commuters) serialized losslessly by `ReplayFixtureIO` (`src/ReplayGif/ReplayFixtureIO.cs`).
+- **Custom fixtures supported:** While `DebugMode` is enabled, press **`F7`** during or after any normal run to export it to `Pictures/Mini Motorways/ReplayFixtures/*.mmreplay` and pass it via `--fixture "<path>"` to `test`, `render`, or `play`.
 - **Headless GPU rendering:** Automated commands launch `Mini Motorways.exe -batchmode` (without `-nographics`) so Unity initializes a real Direct3D 11 GPU context for `Camera.Render()` / `RenderTexture` / `ReadPixels` while staying completely headless.
 - **Save & Steam Cloud isolation:** Whenever the CLI harness is active (`REPLAYGIF_JOB_FILE` set), Harmony patches block all writes and deletes on `PersistentStorageService`, `SteamCloud`, `LocalFileStorage`, and `MotorwaysGame.TrySave` so tests and jump-in sessions can never touch your real saves, stats, or Steam Cloud.
 
@@ -242,44 +254,41 @@ Run from the repository root with PowerShell (`.\replaygif.ps1`). Commands autom
 Pass `--help` (or `-h`) to `.\replaygif.ps1` or anywhere in any subcommand (e.g., `.\replaygif.ps1 --help`, `.\replaygif.ps1 render --help`, `.\replaygif.ps1 play --help`) to print detailed usage, options, defaults, and examples to the console without building or executing anything.
 
 #### 1. Run the Automated Test Suite (`test`)
-Runs all end-to-end tests in a single headless GPU session, validates generated GIFs (binary structure + rendered pixel assertions), deletes temporary GIFs automatically, and checks `BepInEx/LogOutput.log` for errors:
+Runs all end-to-end tests in a single headless GPU session against the default (or custom `--fixture`) `.mmreplay` run, validates generated GIFs (binary structure, rendered pixel assertions, pulse suppression, and the Photo-Mode UI), deletes temporary GIFs automatically, and checks `BepInEx/LogOutput.log` for errors:
 
 ```powershell
 .\replaygif.ps1 test
-.\replaygif.ps1 test --filter pips          # run only matching test names (e.g. trains, ferries, ui)
+.\replaygif.ps1 test --filter ui            # run only matching test names (e.g. pins, pulse, ui)
+.\replaygif.ps1 test --fixture "C:\Users\...\Mini Motorways\ReplayFixtures\my_run.mmreplay"
 .\replaygif.ps1 test --keep-gifs            # keep generated GIFs in tests/output/suite_gifs/
 .\replaygif.ps1 test --max-dim 960          # render suite GIFs at higher resolution (default: 480)
 .\replaygif.ps1 test --no-build
 ```
 
 #### 2. On-the-Spot GIF Generation (`render`)
-Renders a GIF immediately using the active `ReplayEngine` / `GifReplayEncoder` / `ReplayThemeController` implementation — either from a cached `.mmreplay` fixture or by generating a fresh run on the fly:
+Renders a timelapse GIF immediately from the default (or custom `--fixture`) `.mmreplay` run using the active `ReplayEngine` and `GifReplayEncoder` constants (`200x`, `12 fps`, active game theme):
 
 ```powershell
-.\replaygif.ps1 render --map LosAngeles --speed 75x --pips all --theme dark --out tests\output\la_dark.gif
-.\replaygif.ps1 render --fixture tests\fixtures\preset_losangeles_normal_d35.mmreplay --speed 25x --pips overflow --theme standard --colorblind
+.\replaygif.ps1 render
+.\replaygif.ps1 render --pins off --out tests\output\la_clean.gif
+.\replaygif.ps1 render --fixture "C:\Users\...\Mini Motorways\ReplayFixtures\my_run.mmreplay" --pins on
 ```
 
-Options: `--map`, `--fixture`, `--days`, `--seed`, `--mode` (`Normal`|`Expert`), `--speed` (`25x`|`75x`|`200x`), `--pips` (`none`|`overflow`|`all`), `--theme` (`light`|`dark`|`standard`), `--colorblind`, `--fps` (default `12`), `--max-dim` (default `960`), `--out`, `--no-build`.
+Options: `--fixture` (default `tests/fixtures/losangeles_human_run.mmreplay`), `--pins` (`on`|`off`, default `on`), `--max-dim` (default `960`), `--out`, `--no-build`, `--game-dir`, `--timeout`.
 
 #### 3. Jump Straight Into Endgame / GIF Editor (`play`)
-Launches a visible Mini Motorways window (with save, stat, and Steam Cloud isolation active) and fast-forwards a preset long run directly into your target screen for rapid visual & UI iteration:
+Launches a visible Mini Motorways window (with save, stat, and Steam Cloud isolation active) and fast-forwards the default (or custom `--fixture`) `.mmreplay` run directly into your target screen for rapid visual & UI iteration:
 
 ```powershell
-.\replaygif.ps1 play --state before-gameover   # live bustling city paused right before Game Over
-.\replaygif.ps1 play --state gameover          # straight to Game Over screen on a full city
-.\replaygif.ps1 play --state editor            # straight into the Replay GIF Editor on a full city
-.\replaygif.ps1 play --map HongKong --days 30 --state editor
-.\replaygif.ps1 play --fixture path\to\my_run.mmreplay --state gameover
+.\replaygif.ps1 play --state before-gameover   # live city paused right before Game Over
+.\replaygif.ps1 play --state gameover          # straight to Game Over screen
+.\replaygif.ps1 play --state editor            # straight into the Replay GIF screen
+.\replaygif.ps1 play --fixture "C:\Users\...\Mini Motorways\ReplayFixtures\my_run.mmreplay" --state editor
 ```
 
-If no preset fixture is cached yet at `tests/fixtures/`, `play` generates and caches one automatically on first launch so subsequent launches take only a few seconds.
-
-#### 4. Generate Fixtures & Inspect Maps (`generate`, `list-maps`)
+#### 4. Inspect Maps (`list-maps`)
 
 ```powershell
-.\replaygif.ps1 generate --map London --days 30 --out tests\fixtures\london_d30.mmreplay
-.\replaygif.ps1 generate --map LosAngeles --days 14 --resume-at-day 5 --out tests\fixtures\la_resumed.mmreplay
 .\replaygif.ps1 list-maps
 ```
 

@@ -41,7 +41,8 @@ namespace ReplayGif
         internal int RestoredLayerCount;
         internal string AppliedThemeName;
         internal bool HadActiveMotorwayHandles;
-        internal int SuppressedOvercrowdAlertCount;
+        internal int SuppressedPulseAlertCount;
+        internal int ActivePulseViewsSeenDuringRender;
 
         public void DestroyPreviewTextures()
         {
@@ -89,6 +90,9 @@ namespace ReplayGif
         private static readonly FieldInfo MotorwayPolygonsField = AccessTools.Field(typeof(MotorwayGeometryInfo), "_motorwayPolygons");
         private static readonly FieldInfo MotorwayBoundsField = AccessTools.Field(typeof(MotorwayGeometryInfo), "_motorwayBounds");
         private static readonly FieldInfo DebugRenderSetManagerField = AccessTools.Field(typeof(MotorwaysGame), "_debugRenderSetManager");
+        private static readonly FieldInfo ThemeCurrentMapDefinitionField = AccessTools.Field(typeof(MotorwaysThemeDatabase), "_currentMapDefinition");
+        private static readonly FieldInfo ThemeBoundRenderersField = AccessTools.Field(typeof(ThemeMaterialCollection), "_boundRenderers");
+        private static readonly FieldInfo ThemePerGroupRenderersField = AccessTools.Field(typeof(PerGroupMaterialBindings), "_renderersWithColors");
         private static readonly int BigPinActiveHash = Animator.StringToHash("BigPinActive");
         private static readonly int InnerColorShaderId = Shader.PropertyToID("_InnerColor");
 
@@ -97,7 +101,7 @@ namespace ReplayGif
         internal static RunRecording PendingReplayRecording { get; private set; }
         internal static CityDefinition PendingReplayCityDefinition { get; private set; }
         internal static bool IsReplaying => ActiveReplayGame != null || RunRecorder.IsCreatingReplayGame;
-        internal static int SuppressedOvercrowdAlertsDuringRender { get; set; }
+        internal static int SuppressedPulseAlertsDuringRender { get; set; }
 
         private const int MaxPreviewFrames = 140;
         private const int MaxPreviewDimension = 540;
@@ -107,7 +111,6 @@ namespace ReplayGif
             IScope appScope,
             RunRecording recording,
             ReplayRenderOptions options,
-            ReplayThemeController themeController,
             IReplayEncoder encoder,
             GameObject cachedCityPrefab,
             Action<GameObject> onCityPrefabLoaded,
@@ -115,7 +118,7 @@ namespace ReplayGif
             Action<float, string, Texture2D> onProgress,
             Action<ReplayRenderResult> onComplete,
             bool syncLiveCamera = false,
-            bool capturePreviewFrames = true,
+            bool capturePreviewFrames = false,
             Func<int, int, int, Texture> createOverlayTexture = null,
             Material overlayBlitMaterial = null)
         {
@@ -158,12 +161,16 @@ namespace ReplayGif
             bool previousPostProcessing = hasCameraSnapshot && gameCamera.PostProcessingEnabled;
 
             int previousVolume = activePlayer != null ? activePlayer.VolumeSetting : 0;
+            MapDefinition previousThemeMapDef = themeDatabase != null
+                ? ThemeCurrentMapDefinitionField?.GetValue(themeDatabase) as MapDefinition
+                : null;
+            bool switchedThemeMapDef = false;
             bool suspendedBaseGame = false;
             bool hidActiveCity = false;
             bool loggedTrailDiag = false;
             bool loggedTimerPinDiag = false;
             bool loggedSmallPinDiag = false;
-            SuppressedOvercrowdAlertsDuringRender = 0;
+            SuppressedPulseAlertsDuringRender = 0;
 
             try
             {
@@ -332,19 +339,24 @@ namespace ReplayGif
                     replayCityDef.SetBonusTreeActiveState(behaviour.UsesBonusTrees);
                 }
 
-                // Apply chosen theme (including colorblind palette if active) cleanly now that the city & views exist.
-                themeController?.Apply(options.ThemeChoice);
+                // Ensure the theme database targets the recording's map when rendering outside an active
+                // match (e.g. headless CLI renders from Main Menu where _currentMapDefinition is still the
+                // Menu map), while preserving the player's live active theme & colorblind palette as-is.
                 if (themeDatabase != null)
                 {
+                    if (mapDef != null && !ReferenceEquals(previousThemeMapDef, mapDef))
+                    {
+                        themeDatabase.SetCurrentMapDefinition(mapDef, 0f);
+                        themeDatabase.UpdateThemeFromCurrentDefinition(true);
+                        themeDatabase.SnapCurrentTransition();
+                        themeDatabase.Tick(1f);
+                        switchedThemeMapDef = true;
+                    }
+
                     themeDatabase.materialCollection?.SetWorldGridThickness(0f);
                 }
 
-                // Force apply current theme to city static visuals as well (falling back to the live
-                // themeDatabase.TargetTheme when themeController is null so Photo-Mode UI inherits
-                // the player's active Light/Dark/Standard/Colorblind palette seamlessly).
-                Theme activeTheme = themeController != null
-                    ? themeController.GetCurrentTheme()
-                    : (themeDatabase != null ? themeDatabase.TargetTheme : null);
+                Theme activeTheme = themeDatabase != null ? themeDatabase.TargetTheme : null;
                 result.AppliedThemeName = activeTheme != null ? activeTheme.name : string.Empty;
                 if (activeTheme != null)
                 {
@@ -539,14 +551,12 @@ namespace ReplayGif
                     }
 
                     // Sync pin counts to exact simulation demand, flush pin/big-pin animators,
-                    // move unculled layer-5 pin renderers onto captureCam, snap big timer pins,
-                    // and then enforce OverflowOnly small-pin hiding so flushing never re-enables them.
-                    if (options.PipMode != ReplayPipMode.None)
+                    // move unculled layer-5 pin renderers onto captureCam, and snap big timer pins.
+                    if (options.ShowPins)
                     {
                         UpdatePinAnimatorsAndTimers(
                             replayViewClient,
                             captureCam,
-                            options.PipMode,
                             activeTheme,
                             gracePeriod,
                             minOvercrowdForBigPin,
@@ -555,6 +565,9 @@ namespace ReplayGif
                             ref loggedTimerPinDiag,
                             ref loggedSmallPinDiag);
                     }
+
+                    // Track whether any spawn/overcrowd pulse views leaked into the replay scene.
+                    result.ActivePulseViewsSeenDuringRender += CountActivePulseViews(replayViewClient);
 
                     // Flush world-space Canvas layouts/meshes (e.g. newly spawned MotorwayHandle badges)
                     // before manual offscreen Camera.Render() on the same frame.
@@ -629,7 +642,7 @@ namespace ReplayGif
                 yield return null;
 
                 result.EncodedBytes = encoder.Finish();
-                result.SuppressedOvercrowdAlertCount = SuppressedOvercrowdAlertsDuringRender;
+                result.SuppressedPulseAlertCount = SuppressedPulseAlertsDuringRender;
                 result.Succeeded = result.EncodedBytes != null && result.EncodedBytes.Length > 0;
                 if (!result.Succeeded)
                 {
@@ -766,7 +779,22 @@ namespace ReplayGif
                 }
 
                 // Belt-and-suspenders: prune any destroyed renderers left in ThemeMaterialCollection / PerGroupMaterialBindings.
-                ReplayThemeController.PruneDestroyedRenderers(themeDatabase);
+                PruneDestroyedRenderers(themeDatabase);
+
+                if (switchedThemeMapDef && themeDatabase != null && previousThemeMapDef != null)
+                {
+                    try
+                    {
+                        themeDatabase.SetCurrentMapDefinition(previousThemeMapDef, 0f);
+                        themeDatabase.UpdateThemeFromCurrentDefinition(true);
+                        themeDatabase.SnapCurrentTransition();
+                        themeDatabase.Tick(1f);
+                    }
+                    catch (Exception ex)
+                    {
+                        Plugin.Log?.LogWarning($"Failed to restore theme map definition after replay: {ex.Message}");
+                    }
+                }
 
                 // Restore GameCamera exact transform & ortho size AFTER Release(replayGame) so
                 // GameOverScreen's rotated world-space canvas stays perfectly aligned.
@@ -830,7 +858,7 @@ namespace ReplayGif
             bool didFastForward = false;
 
             // Phase 1: Pure fixed-point simulation fast-forward (only when frame jump exceeds trailWindow).
-            // At 25x (2.08s/frame <= 2.4s trailWindow), this loop doesn't run so trails flow continuously!
+            // When simTimePerFrame <= trailWindow, this loop is skipped so trails flow continuously.
             int safetyGuard = 0;
             while ((double)clockModel.Time < fastForwardUntil && simClock.FrameCount < finalFrameCount && safetyGuard < 200000)
             {
@@ -1121,8 +1149,8 @@ namespace ReplayGif
                 }
             }
 
-            // Configure DestinationView pips according to the user's selected ReplayPipMode.
-            ReplayPipMode pipMode = options.PipMode;
+            // Configure DestinationView pins according to the user's Pins toggle.
+            bool showPins = options.ShowPins;
             foreach (DestinationView dest in viewClient.GetViews<DestinationView>())
             {
                 if (dest == null)
@@ -1130,33 +1158,79 @@ namespace ReplayGif
                     continue;
                 }
 
-                ApplyPipModeToDestination(dest, pipMode);
+                ApplyPinsVisibilityToDestination(dest, showPins);
             }
 
-            // Hide transient vehicle pickup PinViews unless showing All pips.
-            bool showPickupPins = pipMode == ReplayPipMode.All;
+            // Show transient vehicle pickup PinViews only when Pins are enabled.
             foreach (PinView pinView in viewClient.GetViews<PinView>())
             {
                 if (pinView != null)
                 {
-                    pinView.SetGameobjectActive(showPickupPins);
+                    pinView.SetGameobjectActive(showPins);
                 }
             }
 
-            // Hide alert ripples when pips are disabled so No Pips is completely clean.
-            bool showAlerts = pipMode != ReplayPipMode.None;
+            // Always disable building-spawn, building-upgrade, disconnected-building, and overcrowding
+            // pulse indicators (both white AlertView circles and building-colored IndicatorEchoView rings)
+            // so sped-up timelapse GIFs stay crisp and non-flashy.
+            foreach (BuildingsIndicatorView indicatorView in viewClient.GetViews<BuildingsIndicatorView>())
+            {
+                if (indicatorView != null)
+                {
+                    indicatorView.AlertsEnabled = false;
+                    indicatorView.StopPulsing();
+                }
+            }
+
             foreach (AlertView alertView in viewClient.GetViews<AlertView>())
             {
                 if (alertView != null)
                 {
-                    alertView.SetGameobjectActive(showAlerts);
+                    alertView.SetGameobjectActive(false);
+                }
+            }
+
+            foreach (IndicatorEchoView echoView in viewClient.GetViews<IndicatorEchoView>())
+            {
+                if (echoView != null)
+                {
+                    echoView.SetGameobjectActive(false);
+                }
+            }
+
+            foreach (IndicatorArrowView arrowView in viewClient.GetViews<IndicatorArrowView>())
+            {
+                if (arrowView != null)
+                {
+                    arrowView.SetGameobjectActive(false);
                 }
             }
         }
 
-        private static void ApplyPipModeToDestination(DestinationView dest, ReplayPipMode pipMode)
+        private static int CountActivePulseViews(ViewClient viewClient)
         {
-            if (pipMode == ReplayPipMode.None)
+            if (viewClient == null)
+            {
+                return 0;
+            }
+
+            int count = 0;
+            foreach (AlertView av in viewClient.GetViews<AlertView>())
+            {
+                if (av != null && av.gameObject.activeInHierarchy) count++;
+            }
+
+            foreach (IndicatorEchoView ev in viewClient.GetViews<IndicatorEchoView>())
+            {
+                if (ev != null && ev.gameObject.activeInHierarchy) count++;
+            }
+
+            return count;
+        }
+
+        private static void ApplyPinsVisibilityToDestination(DestinationView dest, bool showPins)
+        {
+            if (!showPins)
             {
                 dest.SetPinViewVisible(false);
                 return;
@@ -1173,49 +1247,61 @@ namespace ReplayGif
                 return;
             }
 
-            if (pipMode == ReplayPipMode.OverflowOnly)
-            {
-                HideSmallPinsOnAnimator(pinAnimator);
-            }
-
             DestIsShowingPinsField?.SetValue(dest, true);
         }
 
-        private static void HideSmallPinsOnAnimator(DestinationPinAnimatorView pinAnimator)
+        /// <summary>
+        /// Safely strips any destroyed Unity Renderer entries from ThemeMaterialCollection and
+        /// PerGroupMaterialBindings so ThemeDatabase.Tick never hits a NullReferenceException
+        /// in Renderer.SetPropertyBlock after releasing an isolated replay city.
+        /// </summary>
+        internal static void PruneDestroyedRenderers(MotorwaysThemeDatabase themeDatabase)
         {
-            if (pinAnimator == null)
+            if (themeDatabase == null)
             {
                 return;
             }
 
-            if (pinAnimator.pins != null)
+            try
             {
-                for (int i = 0; i < pinAnimator.pins.Count; i++)
+                if (themeDatabase.materialCollection != null && ThemeBoundRenderersField != null)
                 {
-                    SetPinRenderersEnabled(pinAnimator.pins[i], false);
+                    if (ThemeBoundRenderersField.GetValue(themeDatabase.materialCollection) is Dictionary<ThemedMaterialType, List<Renderer>> boundDict)
+                    {
+                        foreach (List<Renderer> list in boundDict.Values)
+                        {
+                            if (list == null) continue;
+                            for (int i = list.Count - 1; i >= 0; i--)
+                            {
+                                if (list[i] == null) list.RemoveAt(i);
+                            }
+                        }
+                    }
+                }
+
+                if (themeDatabase.perGroupMaterials != null && ThemePerGroupRenderersField != null)
+                {
+                    object dictObj = ThemePerGroupRenderersField.GetValue(themeDatabase.perGroupMaterials);
+                    if (dictObj is System.Collections.IDictionary dict)
+                    {
+                        foreach (object val in dict.Values)
+                        {
+                            if (val == null) continue;
+                            FieldInfo boundListField = AccessTools.Field(val.GetType(), "boundRenderers");
+                            if (boundListField?.GetValue(val) is List<Renderer> list)
+                            {
+                                for (int i = list.Count - 1; i >= 0; i--)
+                                {
+                                    if (list[i] == null) list.RemoveAt(i);
+                                }
+                            }
+                        }
+                    }
                 }
             }
-
-            if (pinAnimator.overflowPins != null)
+            catch (Exception ex)
             {
-                for (int i = 0; i < pinAnimator.overflowPins.Count; i++)
-                {
-                    SetPinRenderersEnabled(pinAnimator.overflowPins[i], false);
-                }
-            }
-        }
-
-        private static void SetPinRenderersEnabled(DestinationPinView pin, bool enabled)
-        {
-            if (pin == null)
-            {
-                return;
-            }
-
-            Renderer[] renderers = pin.GetComponentsInChildren<Renderer>(true);
-            for (int i = 0; i < renderers.Length; i++)
-            {
-                renderers[i].enabled = enabled;
+                Plugin.Log?.LogWarning($"PruneDestroyedRenderers encountered an exception: {ex.Message}");
             }
         }
 
@@ -1303,7 +1389,6 @@ namespace ReplayGif
         private static void UpdatePinAnimatorsAndTimers(
             ViewClient viewClient,
             Camera captureCam,
-            ReplayPipMode pipMode,
             Theme activeTheme,
             float gracePeriod,
             float minOvercrowdForBigPin,
@@ -1312,8 +1397,8 @@ namespace ReplayGif
             ref bool loggedTimerPinDiag,
             ref bool loggedSmallPinDiag)
         {
-            // Ensure transient vehicle pickup PinViews (when showing All pips) are on a layer visible to captureCam.
-            if (pipMode == ReplayPipMode.All && captureCam != null)
+            // Ensure transient vehicle pickup PinViews are on a layer visible to captureCam.
+            if (captureCam != null)
             {
                 foreach (PinView pv in viewClient.GetViews<PinView>())
                 {
@@ -1415,14 +1500,7 @@ namespace ReplayGif
                     MoveUnculledRenderersToDefaultLayer(pinAnimator.gameObject, captureCam, modifiedLayers);
                 }
 
-                // 5. Enforce OverflowOnly hiding AFTER flushing animators so small-pin animations
-                // can never re-enable small/overflow pips in OverflowOnly mode.
-                if (pipMode == ReplayPipMode.OverflowOnly)
-                {
-                    HideSmallPinsOnAnimator(pinAnimator);
-                }
-
-                // 6. Snap big timer pin progress, ensure OutsideFlash alpha is 0 when settled in BigPinIdle,
+                // 5. Snap big timer pin progress, ensure OutsideFlash alpha is 0 when settled in BigPinIdle,
                 // and pull TimerPinView's Z cleanly in front of buildings (z=-0.60) and motorways (z=-6.0)
                 // so single-pass captureCam rendering matches GameCamera.UICamera's cleared depth buffer.
                 TimerPinView timerPin = PinAnimatorTimerPinField?.GetValue(pinAnimator) as TimerPinView;
@@ -1498,7 +1576,7 @@ namespace ReplayGif
                             $"parts=[{string.Join(", ", partSummaries)}]");
                     }
                 }
-                else if (!loggedSmallPinDiag && pipMode == ReplayPipMode.All && model != null && model.TotalDemand > 0 && !shouldShowBigPin && pinAnimator.pins != null && pinAnimator.pins.Count > 0)
+                else if (!loggedSmallPinDiag && model != null && model.TotalDemand > 0 && !shouldShowBigPin && pinAnimator.pins != null && pinAnimator.pins.Count > 0)
                 {
                     loggedSmallPinDiag = true;
                     DestinationPinView firstPin = pinAnimator.pins[0];
@@ -1982,10 +2060,41 @@ namespace ReplayGif
     }
 
     /// <summary>
-    /// Disables overcrowded-destination pulse ripples (both repeating AlertView discs and
-    /// IndicatorEchoView rings) during timelapse GIF replays across all pip modes, since
-    /// expanding alerts flash disruptively when played back at 25x-200x speed.
+    /// Disables all building-spawn, building-upgrade, disconnected-building, and overcrowded-destination
+    /// pulse effects (both white circular AlertView discs, subtler building-colored IndicatorEchoView
+    /// rings, and DisconnectedParticles) during timelapse GIF replays so sped-up GIFs stay clean.
     /// </summary>
+    [HarmonyPatch(typeof(BuildingsIndicatorView), nameof(BuildingsIndicatorView.AlertsEnabled), MethodType.Getter)]
+    internal static class BuildingsIndicatorAlertsReplaySuppressPatch
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (ReplayEngine.IsReplaying)
+            {
+                ReplayEngine.SuppressedPulseAlertsDuringRender++;
+                __result = false;
+                return false;
+            }
+
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(DestinationView), nameof(DestinationView.DoDisconnectedPulse))]
+    internal static class DestinationDisconnectedPulseReplaySuppressPatch
+    {
+        private static bool Prefix()
+        {
+            if (ReplayEngine.IsReplaying)
+            {
+                ReplayEngine.SuppressedPulseAlertsDuringRender++;
+                return false;
+            }
+
+            return true;
+        }
+    }
+
     [HarmonyPatch(typeof(DestinationView), nameof(DestinationView.CreateImminentFailAlert))]
     internal static class DestinationImminentFailAlertReplaySuppressPatch
     {
@@ -1993,7 +2102,7 @@ namespace ReplayGif
         {
             if (ReplayEngine.IsReplaying)
             {
-                ReplayEngine.SuppressedOvercrowdAlertsDuringRender++;
+                ReplayEngine.SuppressedPulseAlertsDuringRender++;
                 return false;
             }
 
@@ -2008,7 +2117,7 @@ namespace ReplayGif
         {
             if (ReplayEngine.IsReplaying)
             {
-                ReplayEngine.SuppressedOvercrowdAlertsDuringRender++;
+                ReplayEngine.SuppressedPulseAlertsDuringRender++;
                 return false;
             }
 
