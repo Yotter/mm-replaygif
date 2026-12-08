@@ -11,7 +11,7 @@ namespace ReplayGif
     {
         public const string PluginGuid = "com.replaygif.minimotorways";
         public const string PluginName = "ReplayGif";
-        public const string PluginVersion = "0.2.0";
+        public const string PluginVersion = "1.0.0";
 
         internal static ManualLogSource Log { get; private set; }
         private Harmony _harmony;

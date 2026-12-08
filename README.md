@@ -61,13 +61,15 @@ ReplayGif runs on **BepInEx 5** for the Windows Steam version of **Mini Motorway
    ├── Mini Motorways.exe
    ├── UnityCrashHandler32.exe
    ├── UnityPlayer.dll
-   └── winhttp.dll
+   ├── winhttp.dll
+   ├── LICENSE
+   └── THIRD-PARTY-LICENSES.txt
    ```
 5. Launch **Mini Motorways** through Steam.
 6. **Verify the installation:**
    - Open `<Mini Motorways>\BepInEx\LogOutput.log` in Notepad and look for:
      ```text
-     [Info   : ReplayGif] ReplayGif v0.2.0 loaded — command log recorder and Game Over GIF editor active ...
+     [Info   : ReplayGif] ReplayGif v1.0.0 loaded — command log recorder and Game Over GIF editor active ...
      ```
    - Play any city until Game Over — a **Replay GIF** button will appear directly above the Photo Mode button on the Game Over screen.
 
@@ -76,7 +78,7 @@ ReplayGif runs on **BepInEx 5** for the Windows Steam version of **Mini Motorway
 2. *(Windows 11 tip)* Right-click `ReplayGif.dll` → **Properties** → check **Unblock** (if shown) → **OK**.
 3. Make sure Mini Motorways is closed, then replace `<Mini Motorways>\BepInEx\plugins\ReplayGif.dll`.
 
-> **Bundled third-party components:** The All-in-One ZIP redistributes unmodified **BepInEx 5** & **UnityDoorstop** ([BepInEx/BepInEx](https://github.com/BepInEx/BepInEx), LGPL-2.1) and unmodified **Windows Mono Base Class Libraries** from Unity's open-source Mono runtime ([Unity-Technologies/mono](https://github.com/Unity-Technologies/mono), MIT). No Mini Motorways game files or proprietary `UnityEngine.*.dll` files are bundled.
+> **Bundled third-party components:** The All-in-One ZIP redistributes unmodified **BepInEx 5** & **UnityDoorstop** ([BepInEx/BepInEx](https://github.com/BepInEx/BepInEx), LGPL-2.1), its bundled **HarmonyX** / **MonoMod** / **Mono.Cecil** libraries (MIT), and unmodified **Windows Mono Base Class Libraries** from Unity's open-source Mono runtime ([Unity-Technologies/mono](https://github.com/Unity-Technologies/mono), MIT). Full license notices are included in `THIRD-PARTY-LICENSES.txt`. No Mini Motorways game files or proprietary `UnityEngine.*.dll` files are bundled.
 
 ---
 
@@ -160,8 +162,8 @@ Mini Motorways ships a **stripped** `Mini Motorways_Data\Managed\mscorlib.dll` t
    git clone https://github.com/Yotter/mm-replaygif.git
    cd mm-replaygif
    ```
-3. *(Optional — for normal play)* **Check `DebugMode` settings:**
-   In the source tree, `ModDebugFlags.DebugMode` in `src/ReplayGif/DebugTools.cs` defaults to `true` (enabling `F6`/`F7` dev hotkeys and blocking Steam leaderboards, achievements, and persistent stats). If you are building for normal play rather than development/testing, see [Debug Tools](#debug-tools) to disable it before compiling.
+3. *(Optional — for development/testing)* **Check `DebugMode` settings:**
+   In the source tree, `ModDebugFlags.DebugMode` in `src/ReplayGif/DebugTools.cs` defaults to `false` (ready for normal play, with vanilla stats, achievements, and leaderboards intact). If you want to enable the `F6`/`F7` dev hotkeys or the CLI test harness for development/testing, see [Debug Tools](#debug-tools).
 4. **Make sure Mini Motorways is closed**, then build and deploy `ReplayGif.dll`:
    - **Default Steam install path** (`C:\Program Files (x86)\Steam\steamapps\common\Mini Motorways`):
      ```powershell
@@ -299,7 +301,7 @@ All development and testing tools are controlled from a **single master flag** i
 ```csharp
 public static class ModDebugFlags
 {
-    public static bool DebugMode = true;
+    public static bool DebugMode = false;
 
     public static KeyCode DebugFastForwardKey = KeyCode.F6;
     public static KeyCode DebugSaveFixtureKey = KeyCode.F7;
