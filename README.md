@@ -20,8 +20,8 @@ It records your run using deterministic command-log replay (ignoring player paus
 
 ## Installation
 
-ReplayGif runs on **BepInEx 5** for the Windows Steam version of **Mini Motorways** (Unity `2022.3.62f2`, 32-bit `x86`). Choose either:
-- **[Quick Install (All-in-One ZIP)](#quick-install-all-in-one-zip)** — easiest option for players; includes everything preconfigured in one archive.
+ReplayGif runs on **BepInEx 5** for the **Windows** Steam version of **Mini Motorways** (Unity `2022.3.62f2`, 32-bit `x86`). Choose either:
+- **[Quick Install (All-in-One ZIP)](#quick-install-all-in-one-zip)** — easiest option; includes everything preconfigured in one archive.
 - **[Building from Source (Manual Zero-Trust Setup)](#building-from-source-manual-zero-trust-setup)** — install every dependency yourself directly from its official upstream source (BepInEx, Unity, Microsoft) and inspect & compile `ReplayGif.dll` locally without trusting any pre-built binaries from this repository.
 
 ---
@@ -221,21 +221,6 @@ Mini Motorways ships a **stripped** `Mini Motorways_Data\Managed\mscorlib.dll` t
   - If Mini Motorways is installed outside `C:\Program Files (x86)\Steam\steamapps\common\Mini Motorways`, pass `"-p:GameDir=<your Mini Motorways folder>"`.
 - **`dotnet build` fails to copy `ReplayGif.dll` ("being used by another process"):**
   - Close Mini Motorways before rebuilding so `BepInEx\plugins\ReplayGif.dll` is not locked.
-
----
-
-## GIF Editor Options
-
-Pressing the **Replay GIF** button on the Game Over screen plays the native Photo Mode transition (fading out the Game Over overlay and bringing your finished city cleanly into view, unblurred and straight-on) and opens a Photo-Mode-style Replay GIF interface with no decorative frame.
-
-| Control | Description |
-| --- | --- |
-| **Pins Toggle** *(left toolbar)* | Exact Photo Mode pin toggle. Turns destination pins **on** or **off** in both the live view and the exported timelapse GIF (building-spawn, upgrade, disconnected-building, and overcrowding pulse ripples are always disabled so sped-up GIFs stay clean). |
-| **Text Overlay** *(left toolbar)* | Exact Photo Mode text overlay cycle (**None**, **City Name**, **City Name + Week/Milestone**, or **City Name + Score**, plus the mode/challenge overlay toggle in Endless/Expert/Creative/Challenge runs). Whatever text overlay you select is composited directly onto the exported GIF. |
-| **Create GIF Button** *(right side)* | Styled identically to Photo Mode's shutter button using the native GIF icon. Pressing it plays your full simulated city live in the background (starting zoomed in and pulling back naturally over time) while displaying Mini Motorways' native loading animation on the button. When finished, the GIF is automatically saved to `Pictures/Mini Motorways/` using Mini Motorways' native save pipeline (`ISoftwareCapabilities.SaveGif`) and confirmed with the game's standard GIF-saved popup. |
-| **Back Button** *(top-left)* | Native Photo Mode Back icon button. Cancels any in-progress GIF generation cleanly and plays Photo Mode's return-to-Game-Over animation. |
-
-*(The mod exports at fixed constants defined in `ReplayRenderOptions` in `src/ReplayGif/ReplayModels.cs` — `200x` speed, `12 fps`, `960px` max side — using your active game theme and colorblind palette. Developers can adjust those constants in code if desired.)*
 
 ---
 
