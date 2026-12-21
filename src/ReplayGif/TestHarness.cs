@@ -41,7 +41,12 @@ namespace ReplayGif
         internal static MotorwaysGame PendingLiveGame { get; set; }
         internal static RunRecording PendingLiveRecording { get; set; }
         internal static CityDefinition PendingLiveCityDef { get; set; }
+        internal static string PendingLiveStartError { get; set; }
         internal static bool SuppressLiveGameOverDuringFastForward { get; set; }
+        internal static bool SuppressLiveSetPaused { get; set; }
+        internal static bool AllowScheduledCommandInjection { get; set; }
+        internal static ISimulation LiveFastForwardSim { get; set; }
+        internal static int BlockedExternalCommandCount { get; set; }
 
         private static readonly FieldInfo StartupMenuGameField = AccessTools.Field(typeof(StartupScreen), "_menuGame");
         private static readonly FieldInfo StartupMenuPlacementField = AccessTools.Field(typeof(StartupScreen), "_menuPlacementDefinition");
@@ -440,13 +445,20 @@ namespace ReplayGif
             }
 
             PendingLiveRecording = recording;
+            PendingLiveGame = null;
+            PendingLiveCityDef = null;
+            PendingLiveStartError = null;
+            BlockedExternalCommandCount = 0;
             SuppressLiveGameOverDuringFastForward = true;
+            SuppressLiveSetPaused = true;
 
             var starter = new GameStarter(this);
             if (!starter.StartFromMapDefinition(mapDef, recording.StartedMode, 0f, false, false))
             {
                 PendingLiveRecording = null;
+                PendingLiveStartError = null;
                 SuppressLiveGameOverDuringFastForward = false;
+                SuppressLiveSetPaused = false;
                 onDone(false, $"GameStarter failed to load map '{mapDef.cityName}'.");
                 yield break;
             }
@@ -457,11 +469,38 @@ namespace ReplayGif
                 yield return null;
             }
 
-            if (!starter.CanStart || !starter.Start(screenStack, appScope))
+            bool started = false;
+            Exception startException = null;
+            if (starter.CanStart)
+            {
+                try
+                {
+                    started = starter.Start(screenStack, appScope);
+                }
+                catch (Exception ex)
+                {
+                    startException = ex;
+                }
+            }
+
+            string startError = PendingLiveStartError;
+            if (startException != null || !started || !string.IsNullOrEmpty(startError))
             {
                 PendingLiveRecording = null;
+                PendingLiveGame = null;
+                PendingLiveCityDef = null;
+                PendingLiveStartError = null;
                 SuppressLiveGameOverDuringFastForward = false;
-                onDone(false, "GameStarter timed out or failed to start.");
+                SuppressLiveSetPaused = false;
+                string err = startException != null
+                    ? $"GameStarter.Start threw: {startException.Message}"
+                    : (!string.IsNullOrEmpty(startError) ? startError : "GameStarter timed out or failed to start.");
+                if (startException != null)
+                {
+                    Plugin.Log?.LogError($"TestHarness: {err}\n{startException}");
+                }
+
+                onDone(false, err);
                 yield break;
             }
 
@@ -483,15 +522,19 @@ namespace ReplayGif
             PendingLiveRecording = null;
             PendingLiveGame = null;
             PendingLiveCityDef = null;
+            PendingLiveStartError = null;
 
             if (liveGame == null)
             {
                 SuppressLiveGameOverDuringFastForward = false;
+                SuppressLiveSetPaused = false;
+                LiveFastForwardSim = null;
                 onDone(false, "Timed out waiting for live GameContainerScreen to initialize.");
                 yield break;
             }
 
             ISimulation sim = liveGame.Simulation;
+            LiveFastForwardSim = sim;
             Clock simClock = SimClockField?.GetValue(sim) as Clock;
             ClockModel clockModel = sim.GetModel<ClockModel>();
             SimulationConstantsData simConstants = liveGame.Scope.Get<SimulationConstantsData>();
@@ -499,8 +542,19 @@ namespace ReplayGif
 
             container.SetGameSuspended(true);
             viewClient?.SetAllGameObjectsEnabled(false);
-            sim.IsPaused = false;
+            if (!recording.StartedFromSavedGame)
+            {
+                sim.IsPaused = false;
+            }
+
+            // Avoid wasting CPU re-recording commands during fast-forward; recording is reloaded below.
+            RunRecorder.Clear();
             PlayingBackSimJournalField?.SetValue(liveGame, true);
+            int queuedBeforeFf = (SimCommandsField?.GetValue(sim) as List<Command>)?.Count ?? -1;
+            Plugin.Log?.LogInfo(
+                $"TestHarness [play]: Fast-forward starting at frame={simClock?.FrameCount}, " +
+                $"simTime={(clockModel != null ? (double)clockModel.Time : 0):F2}s, " +
+                $"isPaused={sim.IsPaused}, queuedCommands={queuedBeforeFf}, targetFrame={Math.Max(recording.InitialFrameCount + 5, recording.FinalFrameCount - (wantBeforeGameOver ? 15 : 2))}.");
 
             double stopSimTime = wantBeforeGameOver
                 ? Math.Max((double)recording.InitialSimTime + 1.0, (double)recording.FinalSimTime - 5.0)
@@ -530,8 +584,31 @@ namespace ReplayGif
                     }
                 }
 
-                sim.Step();
+                try
+                {
+                    sim.Step();
+                }
+                catch (Exception stepEx)
+                {
+                    SuppressLiveGameOverDuringFastForward = false;
+                    SuppressLiveSetPaused = false;
+                    LiveFastForwardSim = null;
+                    string msg = $"Simulation.Step() threw at frame={simClock?.FrameCount}, simTime={(clockModel != null ? (double)clockModel.Time : 0):F2}s: {stepEx.Message}";
+                    Plugin.Log?.LogError($"TestHarness [play]: {msg}\n{stepEx}");
+                    onDone(false, msg);
+                    yield break;
+                }
+
                 safety++;
+
+                if ((safety % 50000) == 0)
+                {
+                    int remCmds = (SimCommandsField?.GetValue(sim) as List<Command>)?.Count ?? -1;
+                    Plugin.Log?.LogInfo(
+                        $"TestHarness [play] progress: frame={simClock?.FrameCount}/{targetFrame}, " +
+                        $"simTime={(clockModel != null ? (double)clockModel.Time : 0):F2}s, " +
+                        $"isPaused={sim.IsPaused}, remainingCmds={remCmds}.");
+                }
 
                 if ((safety & 255) == 0 && ffSliceSw.ElapsedMilliseconds >= 80)
                 {
@@ -560,6 +637,13 @@ namespace ReplayGif
             }
 
             SuppressLiveGameOverDuringFastForward = false;
+            SuppressLiveSetPaused = false;
+            LiveFastForwardSim = null;
+            if (BlockedExternalCommandCount > 0)
+            {
+                Plugin.Log?.LogInfo($"TestHarness [play]: Suppressed {BlockedExternalCommandCount} external simulation command(s) during startup/fast-forward.");
+                BlockedExternalCommandCount = 0;
+            }
 
             if (wantBeforeGameOver)
             {
@@ -2170,6 +2254,105 @@ namespace ReplayGif
     }
 
     /// <summary>
+    /// Imports InitialSimulationSnapshot and queues post-resume commands before MotorwaysGame.Start
+    /// checks for CityModel, so resumed saved-game fixtures enter GameStartReason.Resumed cleanly.
+    /// </summary>
+    [HarmonyPatch(typeof(MotorwaysGame), nameof(MotorwaysGame.Start))]
+    internal static class HarnessLiveStartResumedPatch
+    {
+        private static void Prefix(MotorwaysGame __instance, CityDefinition cityDefinition)
+        {
+            if (!TestHarness.IsActive ||
+                TestHarness.PendingLiveRecording == null ||
+                ReferenceEquals(__instance, ReplayEngine.ActiveReplayGame))
+            {
+                return;
+            }
+
+            RunRecording recording = TestHarness.PendingLiveRecording;
+            if (!recording.StartedFromSavedGame)
+            {
+                return;
+            }
+
+            if (cityDefinition == null)
+            {
+                TestHarness.PendingLiveStartError =
+                    $"Resumed fixture '{recording.CityName}' started with a null CityDefinition.";
+                Plugin.Log?.LogError($"TestHarness: {TestHarness.PendingLiveStartError}");
+                return;
+            }
+
+            if (recording.InitialSimulationSnapshot == null || recording.InitialSimulationSnapshot.Length == 0)
+            {
+                TestHarness.PendingLiveStartError =
+                    $"Resumed fixture '{recording.CityName}' is missing InitialSimulationSnapshot data.";
+                Plugin.Log?.LogError($"TestHarness: {TestHarness.PendingLiveStartError}");
+                return;
+            }
+
+            bool pathfinderPaused = false;
+            try
+            {
+                __instance.Scope.Get<City>().Definition = cityDefinition;
+                __instance.PausePathfinder();
+                pathfinderPaused = true;
+
+                bool imported;
+                using (var reader = new BinaryReader(new MemoryStream(recording.InitialSimulationSnapshot)))
+                {
+                    imported = __instance.Scope.Import<ISimulation>(reader) != null;
+                }
+
+                __instance.ResumePathfinder();
+                pathfinderPaused = false;
+
+                if (!imported)
+                {
+                    TestHarness.PendingLiveStartError =
+                        $"Failed to deserialize initial saved-game state for resumed fixture '{recording.CityName}'.";
+                    Plugin.Log?.LogError($"TestHarness: {TestHarness.PendingLiveStartError}");
+                    return;
+                }
+
+                __instance.FixDeserializedSimulation(cityDefinition);
+
+                GameRules rules = __instance.Scope.Get<City>().Rules;
+                TestHarness.PendingLiveGame = __instance;
+                TestHarness.PendingLiveCityDef = cityDefinition;
+                TestHarness.AllowScheduledCommandInjection = true;
+                try
+                {
+                    ReplayEngine.ScheduleRecordedCommands(
+                        __instance,
+                        recording,
+                        cityDefinition,
+                        rules,
+                        skipInitCity: true);
+                }
+                finally
+                {
+                    TestHarness.AllowScheduledCommandInjection = false;
+                }
+
+                Plugin.Log?.LogInfo(
+                    $"TestHarness: Imported resumed snapshot ({recording.InitialSimulationSnapshot.Length} bytes) for '{recording.CityName}' starting at frame {recording.InitialFrameCount}.");
+            }
+            catch (Exception ex)
+            {
+                if (pathfinderPaused)
+                {
+                    __instance.ResumePathfinder();
+                }
+
+                TestHarness.PendingLiveStartError =
+                    $"Exception importing resumed fixture '{recording.CityName}': {ex.Message}";
+                Plugin.Log?.LogError($"TestHarness: {TestHarness.PendingLiveStartError}\n{ex}");
+            }
+        }
+    }
+
+    /// <summary>
     /// Injects a recorded RunRecording fixture into a live GameStarter-launched MotorwaysGame
     /// so 'play' / UI tests can fast-forward a real visible city directly to endgame.
     /// </summary>
@@ -2182,17 +2365,39 @@ namespace ReplayGif
                 TestHarness.PendingLiveRecording != null &&
                 !ReferenceEquals(__instance, ReplayEngine.ActiveReplayGame))
             {
+                RunRecording recording = TestHarness.PendingLiveRecording;
+                if (recording.StartedFromSavedGame)
+                {
+                    if (string.IsNullOrEmpty(TestHarness.PendingLiveStartError))
+                    {
+                        TestHarness.PendingLiveStartError =
+                            $"Resumed fixture '{recording.CityName}' reached TryLoadSimulationJournal without importing InitialSimulationSnapshot.";
+                        Plugin.Log?.LogError($"TestHarness: {TestHarness.PendingLiveStartError}");
+                    }
+
+                    __result = true;
+                    return false;
+                }
+
                 CityDefinition cityDef = __instance.StartedWithCityDefinition;
                 if (cityDef != null)
                 {
                     TestHarness.PendingLiveGame = __instance;
                     TestHarness.PendingLiveCityDef = cityDef;
-                    __result = ReplayEngine.ScheduleRecordedCommands(
-                        __instance,
-                        TestHarness.PendingLiveRecording,
-                        cityDef,
-                        rules,
-                        skipInitCity: false);
+                    TestHarness.AllowScheduledCommandInjection = true;
+                    try
+                    {
+                        __result = ReplayEngine.ScheduleRecordedCommands(
+                            __instance,
+                            recording,
+                            cityDef,
+                            rules,
+                            skipInitCity: false);
+                    }
+                    finally
+                    {
+                        TestHarness.AllowScheduledCommandInjection = false;
+                    }
                     return false;
                 }
             }
@@ -2207,6 +2412,48 @@ namespace ReplayGif
         private static bool Prefix()
         {
             return !(TestHarness.IsActive && TestHarness.SuppressLiveGameOverDuringFastForward);
+        }
+    }
+
+    /// <summary>
+    /// Prevents GameContainerScreen.TransitionIn / OnTransitionedIn from scheduling stray
+    /// SetPausedCommand(false) entries into a recorded fixture's command queue during live 'play'.
+    /// </summary>
+    [HarmonyPatch(typeof(Game), nameof(Game.SetPaused))]
+    internal static class HarnessSuppressLiveSetPausedPatch
+    {
+        private static bool Prefix(Game __instance)
+        {
+            if (TestHarness.IsActive &&
+                TestHarness.SuppressLiveSetPaused &&
+                !ReferenceEquals(__instance, ReplayEngine.ActiveReplayGame))
+            {
+                return false;
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Blocks stray user input / UI commands (e.g. accidental clicks or DrawRoadAction during
+    /// background fast-forward) from mutating the recorded fixture's simulation queue.
+    /// </summary>
+    [HarmonyPatch(typeof(Simulation), nameof(Simulation.ScheduleCommand))]
+    internal static class HarnessBlockExternalCommandsPatch
+    {
+        private static bool Prefix(Simulation __instance, Command command)
+        {
+            if (TestHarness.IsActive &&
+                TestHarness.SuppressLiveSetPaused &&
+                !TestHarness.AllowScheduledCommandInjection &&
+                (ReferenceEquals(__instance, TestHarness.LiveFastForwardSim) || TestHarness.PendingLiveRecording != null))
+            {
+                TestHarness.BlockedExternalCommandCount++;
+                return false;
+            }
+
+            return true;
         }
     }
 }
